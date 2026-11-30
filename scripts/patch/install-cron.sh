@@ -6,13 +6,20 @@
 #
 # macOS는 cron과 launchd가 띄운 프로세스가 데스크톱 같은 보호 폴더 아래 파일을 읽지 못하게 막는다.
 # 그래서 patchd.py와 그것이 읽는 설정만 보호 폴더 밖의 실행 사본에 복사해 거기서 돌린다.
-# 상태 파일도 그 사본의 state/에 쌓이고 수집기는 .env의 SECDASH_STATE_DIR로 그 폴더를 마운트한다.
+# 상태 파일도 그 사본의 state/에 쌓인다. 이 저장소에 수집기 compose가 있으면 .env의 SECDASH_STATE_DIR로 그 폴더를 연결한다.
 # netwatch, 저장소의 .env, secrets/generated/ssh_targets, config/patchd.json은 원본이 있을 때만 다룬다.
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 RUN="${SECDASH_PATCHD_HOME:-$HOME/.local/share/secdash-patchd}"
 TAG="# secdash-patchd"
-PYTHON="${SECDASH_PYTHON:-/usr/bin/python3}"
+# 설치할 때 cron 줄에 박을 python3다. SECDASH_PYTHON, /usr/bin/python3, PATH의 python3 순으로 고른다.
+if [ -n "${SECDASH_PYTHON:-}" ]; then
+  PYTHON="$SECDASH_PYTHON"
+elif [ -x /usr/bin/python3 ]; then
+  PYTHON=/usr/bin/python3
+else
+  PYTHON="$(command -v python3 2>/dev/null || true)"
+fi
 
 sync_copy() {
   mkdir -p "$RUN/scripts/patch" "$RUN/config" "$RUN/secrets/generated" "$RUN/state"
@@ -62,7 +69,7 @@ pull_cli_image() {
 }
 
 remove_cron() {
-  { crontab -l 2>/dev/null || true; } | grep -v -F "$TAG" | crontab -
+  { crontab -l 2>/dev/null || true; } | { grep -v -F "$TAG" || true; } | crontab -
 }
 
 case "${1:-}" in
@@ -77,6 +84,17 @@ case "${1:-}" in
   *) echo "사용법: $(basename "$0") [--sync | --uninstall]" >&2; exit 2 ;;
 esac
 
+# cron은 PATH가 짧아 절대 경로가 필요하다. 설치 전에 Python 3.9 이상인지 확인한다.
+case "$PYTHON" in
+  /*) ;;
+  *) PYTHON="" ;;
+esac
+if [ -z "$PYTHON" ] || [ ! -x "$PYTHON" ] \
+   || ! "$PYTHON" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+  echo "Python 3.9 이상을 찾지 못했습니다. SECDASH_PYTHON=/절대/경로/python3 로 지정해 다시 실행하세요." >&2
+  exit 1
+fi
+
 sync_copy
 line="40 4 * * * cd $RUN && $PYTHON scripts/patch/patchd.py run >> state/patchd.log 2>&1 $TAG"
 line2="*/5 * * * * cd $RUN && $PYTHON scripts/patch/patchd.py approvals >> state/patchd.log 2>&1 $TAG"
@@ -87,14 +105,18 @@ if [ -f "$REPO/scripts/netwatch/netwatch.py" ]; then
   have_netwatch=1
   summary="매일 04:40(조회와 알림), 5분마다(텔레그램 승인 처리), 5분마다(공유기 새 기기 알림), 매분(화면 요청 실행)"
 fi
-{ { crontab -l 2>/dev/null || true; } | grep -v -F "$TAG"; echo "$line"; echo "$line2"
+{ { crontab -l 2>/dev/null || true; } | { grep -v -F "$TAG" || true; }; echo "$line"; echo "$line2"
   if [ "$have_netwatch" = 1 ]; then
     echo "*/5 * * * * cd $RUN && $PYTHON scripts/netwatch/netwatch.py run >> state/netwatch.log 2>&1 $TAG"
   fi
   echo "$line4"; } | crontab -
 echo "cron에 등록했습니다: $summary"
 pull_cli_image
-if [ -f "$REPO/.env" ] && ! grep -q '^SECDASH_STATE_DIR=' "$REPO/.env"; then
+# 이 저장소의 수집기 compose가 SECDASH_STATE_DIR을 읽을 때만 .env에 연결한다.
+if [ -f "$REPO/.env" ] && [ -f "$REPO/docker-compose.yml" ] \
+   && grep -q 'SECDASH_STATE_DIR' "$REPO/docker-compose.yml" \
+   && ! grep -q '^SECDASH_STATE_DIR=' "$REPO/.env"; then
   echo "SECDASH_STATE_DIR=$RUN/state" >> "$REPO/.env"
   echo ".env에 SECDASH_STATE_DIR을 넣었습니다. 수집기를 다시 띄웁니다: docker compose up -d collector"
 fi
+echo "상태 폴더: $RUN/state (화면 compose의 PATCHD_STATE에 이 경로를 넣으세요)"

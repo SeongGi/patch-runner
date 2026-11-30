@@ -1077,6 +1077,10 @@ TG_TIMEOUT = 15
 NOTIFY_REPEAT_SECONDS = 7 * 24 * 3600
 
 
+class TelegramNotConfigured(Exception):
+    """텔레그램 설정 파일을 어디에도 지정하지 않았고 기본 경로에도 없다. 선택 기능이라 오류가 아니다."""
+
+
 def tg_env_path() -> Path:
     """텔레그램 설정 파일 경로를 돌려준다. 설정 값의 ~는 홈 폴더로 푼다."""
     chosen = os.environ.get("SECDASH_TG_ENV") or SETTINGS.get("telegram_env")
@@ -1084,8 +1088,15 @@ def tg_env_path() -> Path:
 
 
 def load_tg_credentials(path: Path | None = None) -> tuple:
-    """텔레그램 봇의 .env에서 봇 토큰과 대화방 번호를 읽는다. 값은 복사하거나 출력하지 않는다."""
+    """텔레그램 봇의 .env에서 봇 토큰과 대화방 번호를 읽는다. 값은 복사하거나 출력하지 않는다.
+
+    경로를 하나도 지정하지 않았고 기본 경로에도 파일이 없으면 TelegramNotConfigured를 낸다.
+    경로를 지정했는데 파일이 없으면 설정 실수이므로 FileNotFoundError를 그대로 낸다.
+    """
     if path is None:
+        if (not os.environ.get("SECDASH_TG_ENV") and not SETTINGS.get("telegram_env")
+                and not TG_ENV_DEFAULT.exists()):
+            raise TelegramNotConfigured("텔레그램 설정이 없습니다")
         path = tg_env_path()
     vals: dict = {}
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -1175,6 +1186,9 @@ def cmd_notify(state_dir: Path = STATE_DIR, dry_run: bool = False, now=time.time
         return 0
     try:
         send(text, creds_loader())
+    except TelegramNotConfigured:
+        print("[notify] 텔레그램 설정이 없어 알림을 보내지 않습니다 (알릴 일 %d건)" % len(fresh), flush=True)
+        return rc_req
     except Exception as exc:
         print("[notify] %s: %s" % (type(exc).__name__, exc), file=sys.stderr, flush=True)
         return 1
@@ -1251,11 +1265,20 @@ def request_reboots(state_dir: Path, patch: dict, t: float, send=send_telegram,
         text = "[보안 대시보드] %s 재부팅이 필요합니다%s\n승인하면 1분 안에 재부팅하고 돌아올 때까지 확인합니다. 24시간 안에 답이 없으면 보류됩니다." % (
             nid, " (" + pkgs + ")" if pkgs else "")
         try:
-            send(text, creds_loader(), buttons=[("재부팅 승인", "sd:ok:" + rid), ("보류", "sd:no:" + rid)])
+            creds = creds_loader()
+        except TelegramNotConfigured:
+            creds = None
         except Exception as exc:
             print("[request] %s 요청 전송 실패 %s: %s" % (nid, type(exc).__name__, exc), file=sys.stderr, flush=True)
             rc = 1
             continue
+        if creds is not None:
+            try:
+                send(text, creds, buttons=[("재부팅 승인", "sd:ok:" + rid), ("보류", "sd:no:" + rid)])
+            except Exception as exc:
+                print("[request] %s 요청 전송 실패 %s: %s" % (nid, type(exc).__name__, exc), file=sys.stderr, flush=True)
+                rc = 1
+                continue
         reqs[rid] = {"node": nid, "status": "pending", "created": int(t)}
         try:
             with state_lock(state_dir):
@@ -1266,7 +1289,11 @@ def request_reboots(state_dir: Path, patch: dict, t: float, send=send_telegram,
             print("[request] %s 요청을 기록하지 못했습니다: %s" % (nid, exc), file=sys.stderr, flush=True)
             rc = 1
             continue
-        print("[request] %s 재부팅 승인 요청을 보냈습니다" % nid, flush=True)
+        if creds is None:
+            print("[request] %s 재부팅이 필요합니다. 텔레그램 설정이 없어 승인 요청을 보내지 않았습니다. "
+                  "승인하려면 state/approvals/%s.json에 {\"decision\": \"approve\"}를 쓰세요" % (nid, rid), flush=True)
+        else:
+            print("[request] %s 재부팅 승인 요청을 보냈습니다" % nid, flush=True)
     return rc
 
 
@@ -1414,6 +1441,8 @@ def _approvals_locked(state_dir, assets, now, send, creds_loader, alias_of, runn
     def tell(text: str):
         try:
             send(text, creds_loader())
+        except TelegramNotConfigured:
+            pass  # 텔레그램은 선택 기능이라 설정이 없으면 조용히 넘어간다.
         except Exception as exc:
             print("[approvals] 알림 전송 실패 %s: %s" % (type(exc).__name__, exc), file=sys.stderr, flush=True)
 
@@ -2133,6 +2162,8 @@ class Env:
 def tell(env: Env, text: str) -> None:
     try:
         env.send(text, env.creds_loader())
+    except TelegramNotConfigured:
+        pass  # 텔레그램은 선택 기능이라 설정이 없으면 조용히 넘어간다.
     except Exception as exc:  # 알림이 실패해도 작업은 계속한다.
         print("[jobs] 알림 전송 실패 %s: %s" % (type(exc).__name__, exc), file=sys.stderr, flush=True)
 
@@ -3401,11 +3432,14 @@ def _shell_path(path: str) -> str:
 
 def hostkey_advice(o: dict, key: str | None = None) -> list:
     port = o.get("port")
-    scan = "ssh-keyscan %s-t ed25519 %s | ssh-keygen -lf -" % ("-p %d " % port if port and port != 22 else "", o["host"])
+    port_opt = "-p %d " % port if port and port != 22 else ""
+    scan = "ssh-keyscan %s-t ed25519 %s | ssh-keygen -lf -" % (port_opt, o["host"])
+    register = "ssh-keyscan %s-t ed25519 %s >> ~/.ssh/known_hosts" % (port_opt, o["host"])
     direct = "ssh %s%s%s" % ("-p %d " % port if port and port != 22 else "", "-i %s " % _shell_path(key) if key else "", o["ssh"])
     remove = "ssh-keygen -R %s" % ("'[%s]:%d'" % (o["host"], port) if port and port != 22 else o["host"])
     return ["서버 콘솔에서 확인한 호스트 키 지문을 아래 명령의 결과와 비교하세요.", "  " + scan,
             "지문이 같으면 아래 명령으로 한 번 직접 접속해 호스트 키를 등록하세요.", "  " + direct,
+            "직접 접속할 수 없는 자동 환경이면 지문을 확인한 뒤 아래 명령으로 등록하세요.", "  " + register,
             "지문이 바뀐 경우는 서버를 다시 만든 것이 확실할 때만 아래 명령으로 옛 항목을 지우세요.", "  " + remove]
 
 
@@ -3521,9 +3555,12 @@ def key_advice(o: dict, snippets: dict, nas_key=None) -> list:
                     "ssh-copy-id를 쓸 수 없으면 서버의 ~/.ssh/authorized_keys에 아래 줄을 한 줄로 추가하세요."]
         return ["공개 키 파일(%s)이 없거나 형식이 맞지 않습니다. 다음 명령으로 만든 뒤 다시 실행하세요: ssh-keygen -y -f %s > %s"
                 % (pub_path, o["key"], pub_path)]
-    snippets["keygen"] = 'ssh-keygen -t ed25519 -f ~/.ssh/secdash_%s -N "" -C secdash-%s' % (o["id"], o["id"])
+    if os.path.isfile(os.path.expanduser("~/.ssh/patchd_%s" % o["id"])):
+        return ["~/.ssh/patchd_%s 키가 이미 있습니다. --key ~/.ssh/patchd_%s 옵션을 붙여 같은 명령을 다시 실행하세요."
+                % (o["id"], o["id"])]
+    snippets["keygen"] = 'ssh-keygen -t ed25519 -f ~/.ssh/patchd_%s -N "" -C patchd-%s' % (o["id"], o["id"])
     return ["접속용 키가 없거나 서버에 등록되지 않았습니다. 아래 명령으로 키를 만들고 공개 키를 서버에 등록한 뒤 "
-            "--key ~/.ssh/secdash_%s 옵션을 붙여 같은 명령을 다시 실행하세요." % o["id"]]
+            "--key ~/.ssh/patchd_%s 옵션을 붙여 같은 명령을 다시 실행하세요." % o["id"]]
 
 
 def _key_usable(runner, key: str, env: dict) -> bool:
@@ -3598,6 +3635,13 @@ def _setup_server(o: dict, runner, alias_of, env: dict) -> tuple:
             text, cmd = sudoers_snippets(o["user"], parsed["sudo"], parsed["pkg"])
             snippets["sudoers"], snippets["sudoers_install"] = text, cmd
             advice.append({"check": "sudo", "lines": sudo_advice(parsed["sudo"], o["user"])})
+        if checks["systemd_run"]["status"] == "fail":
+            advice.append({"check": "systemd_run", "lines": [
+                "patchd는 서버에서 systemd-run으로 패키지 작업과 재부팅을 실행합니다. systemd가 도는 리눅스 서버가 필요합니다.",
+                "컨테이너나 WSL처럼 systemd 없이 도는 환경은 지원하지 않습니다. 서버에서 systemctl --version과 command -v systemd-run으로 확인하세요."]})
+        if checks["pkg"]["status"] == "fail":
+            advice.append({"check": "pkg", "lines": [
+                "patchd는 apt(Debian, Ubuntu)와 dnf(RHEL, Oracle Linux 계열) 서버만 지원합니다."]})
         rc, out, err = runner(argv, REMOTE_SCRIPT, SCAN_TIMEOUT, env)
         if rc != 0:
             code, message = classify_setup_failure(rc, out, err)

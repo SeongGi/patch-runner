@@ -1465,6 +1465,25 @@ class ProgressTest(Base):
         self.assertEqual((j["steps"], j["step_detail"], j["progress"], j["heartbeat"]), ([], None, None, None))
 
 
+class TellTest(Base):
+    def test_tell_is_silent_when_telegram_not_configured(self):
+        def unconfigured():
+            raise patchd.TelegramNotConfigured("없음")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            patchd.tell(self.env(creds_loader=unconfigured), "안녕")
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(self.sent, [])
+
+    def test_tell_reports_other_failures(self):
+        def broken():
+            raise ValueError("형식")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            patchd.tell(self.env(creds_loader=broken), "안녕")
+        self.assertIn("[jobs] 알림 전송 실패 ValueError", err.getvalue())
+
+
 class ApprovalsLockTest(Base):
     def setUp(self):
         super().setUp()

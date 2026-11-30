@@ -4,6 +4,8 @@
 
 ![장비 카드와 진행 중인 작업](docs/screenshots/overview.png)
 
+설치는 아래 [설치](#설치)를, 화면 사용법은 [사용 설명](docs/USAGE.md)을 보십시오.
+
 ## 무엇을 하나요
 
 **조회**
@@ -65,44 +67,110 @@ web/patch.py  ── 읽기 ──▶  state/*.json   ◀── 쓰기 ──  s
 
 ## 설치
 
-1. 저장소를 받습니다.
-   ```sh
-   git clone https://github.com/SeongGi/patch-runner.git
-   cd patch-runner
-   ```
-2. 장비 목록과 설정을 만듭니다.
-   ```sh
-   cp config/assets.example.yml config/assets.yml
-   cp config/patchd.example.json config/patchd.json   # 선택
-   ```
-3. 서버를 하나씩 연결합니다. `setup`은 서버나 설정 파일에 아무것도 쓰지 않고 점검 결과와 고칠 방법만 출력합니다.
-   ```sh
-   python3 scripts/patch/patchd.py setup --id web1 --ssh deploy@203.0.113.21 --key ~/.ssh/patchd_web1
-   ```
-   ```
-   서버 연동 점검: web1 (deploy@203.0.113.21)
-     ✓ SSH 접속            deploy@203.0.113.21
-     ✓ 접속 계정           deploy
-     ✓ 키 암호             암호 없는 키
-     ✓ 암호 없는 sudo
-     ✓ systemd-run
-     ✓ 패키지 관리자       apt (Ubuntu 24.04.1 LTS, x86_64)
-     - Docker              없음(해당 없음)
-     ✓ patchd 조회         보안 2, 일반 14, 자동 업데이트 켜짐, 재부팅 필요 없음
-     ✓ 접속 별칭           별칭 web1 접속 확인
-   ```
-   실패한 항목이 있으면 공개 키 등록 명령, sudoers 줄과 넣는 명령, `~/.ssh/config`의 Host 묶음을 함께 출력합니다. 끝에 나온 노드 조각을 `config/assets.yml`에 넣습니다. `--json`을 붙이면 같은 결과를 JSON으로 냅니다.
-4. cron에 등록합니다. 매일 04:40 조회와 알림, 5분마다 승인 처리, 매분 화면 요청 실행이 등록됩니다.
-   ```sh
-   scripts/patch/install-cron.sh
-   ```
-   macOS의 cron은 데스크톱 같은 보호 폴더를 읽지 못하므로 스크립트가 실행 사본을 `~/.local/share/secdash-patchd`에 만들어 거기서 돌립니다. 설정을 고친 뒤에는 `install-cron.sh --sync`로 사본을 맞춥니다.
-5. 화면을 띄웁니다. `web/docker-compose.example.yml`을 참고해 게이트 뒤에 붙입니다.
-   ```sh
-   cp web/ui.example.json web/ui.json
-   echo "you@example.com" > web/allowed-emails.txt
-   ```
-   `TRUSTED_PROXY`(게이트 컨테이너의 고정 주소)와 `ALLOWED_ORIGIN`(화면 주소)을 반드시 넣으십시오. 둘 중 하나라도 없으면 모든 요청을 거절합니다.
+아래 명령은 모두 **관리 호스트**(patchd를 돌릴 컴퓨터 한 대)에서 실행합니다. 예시의 `web1`과 `deploy@203.0.113.21`은 자기 서버의 이름과 접속 계정으로 바꿉니다.
+
+### 1. 저장소 받기
+
+```sh
+git clone https://github.com/SeongGi/patch-runner.git
+cd patch-runner
+cp config/assets.example.yml config/assets.yml
+cp config/patchd.example.json config/patchd.json   # 선택. 기본값만 들어 있습니다
+```
+
+`config/assets.yml`의 예시 노드(`edge`, `web1`, `db1`, `nas`)와 `software`, `domains` 항목은 **모두 지우거나 자기 값으로 바꾸십시오.** 남겨 두면 patchd가 없는 주소에 접속을 시도하느라 매번 시간이 걸리고 화면에 "조치 필요" 카드가 뜹니다.
+
+### 2. 서버마다 접속 키 만들기와 점검
+
+서버 한 대마다 암호 없는 전용 키를 만들고 서버에 등록합니다. cron에는 ssh-agent가 없어 암호가 걸린 키는 쓸 수 없습니다.
+
+```sh
+ssh-keygen -t ed25519 -f ~/.ssh/patchd_web1 -N "" -C patchd-web1
+ssh-copy-id -i ~/.ssh/patchd_web1.pub deploy@203.0.113.21
+```
+
+처음 접속하는 서버라면 호스트 키를 먼저 등록해야 합니다. 서버 콘솔에서 확인한 지문과 `ssh-keyscan -t ed25519 203.0.113.21 | ssh-keygen -lf -`의 결과가 같으면, 직접 한 번 접속하거나 `ssh-keyscan -t ed25519 203.0.113.21 >> ~/.ssh/known_hosts`로 등록합니다.
+
+그다음 `setup`으로 점검합니다. `setup`은 서버나 설정 파일에 아무것도 쓰지 않고 점검 결과와 고칠 방법만 출력합니다.
+
+```sh
+python3 scripts/patch/patchd.py setup --id web1 --ssh deploy@203.0.113.21 --key ~/.ssh/patchd_web1
+```
+
+실패한 항목이 있으면 고칠 방법(공개 키 등록 명령, sudoers 줄과 넣는 명령 등)을 함께 출력합니다. 고친 뒤 같은 명령을 다시 실행합니다. `--json`을 붙이면 같은 결과를 JSON으로 냅니다.
+
+### 3. 접속 별칭 만들기
+
+patchd는 cron에서 `ssh <노드 id>`로 접속하므로 키는 `~/.ssh/config`의 별칭으로 알려 줘야 합니다. `setup`이 출력한 Host 묶음을 `~/.ssh/config`에 넣습니다.
+
+```
+Host web1
+  HostName 203.0.113.21
+  User deploy
+  IdentityFile ~/.ssh/patchd_web1
+  IdentitiesOnly yes
+```
+
+그리고 `--key` 없이 다시 점검합니다. 모두 통과하면 끝에 나온 노드 조각을 `config/assets.yml`의 `nodes`에 넣습니다.
+
+```sh
+python3 scripts/patch/patchd.py setup --id web1 --ssh deploy@203.0.113.21
+```
+```
+서버 연동 점검: web1 (deploy@203.0.113.21)
+  ✓ SSH 접속            deploy@203.0.113.21
+  ✓ 접속 계정           deploy
+  - 키 암호             --key 없음
+  ✓ 암호 없는 sudo
+  ✓ systemd-run
+  ✓ 패키지 관리자       apt (Ubuntu 24.04.1 LTS, x86_64)
+  - Docker              없음(해당 없음)
+  ✓ patchd 조회         보안 2, 일반 14, 자동 업데이트 켜짐, 재부팅 필요 없음
+  ✓ 접속 별칭           별칭 web1
+```
+
+서버마다 2~3단계를 되풀이합니다.
+
+### 4. cron 등록
+
+```sh
+scripts/patch/install-cron.sh
+```
+
+매일 04:40 조회와 알림, 5분마다 재부팅 승인 처리, 매분 화면 요청 실행이 등록됩니다. 스크립트는 저장소의 `patchd.py`와 설정을 **실행 사본** `~/.local/share/secdash-patchd`에 복사해 거기서 돌립니다(macOS의 cron이 데스크톱 같은 보호 폴더를 읽지 못하기 때문입니다). 그래서:
+
+- 설정(`assets.yml`, `patchd.json`)을 고친 뒤에는 `scripts/patch/install-cron.sh --sync`로 사본을 맞춥니다.
+- 상태 파일은 `~/.local/share/secdash-patchd/state`에 쌓입니다. 스크립트가 끝에 이 경로를 출력합니다. 저장소 안의 `state/`가 아닙니다.
+- cron은 Python을 절대 경로로 부릅니다. `/usr/bin/python3`가 없으면 `PATH`의 `python3`를 찾고, 3.9 이상을 찾지 못하면 멈춥니다. 다른 Python을 쓰려면 `SECDASH_PYTHON=/절대/경로/python3 scripts/patch/install-cron.sh`로 실행합니다.
+- 실행 사본 위치는 `SECDASH_PATCHD_HOME`으로 바꿀 수 있습니다. 지우려면 `install-cron.sh --uninstall`을 실행합니다(사본 폴더는 남깁니다).
+
+첫 조회를 바로 보려면 `cd ~/.local/share/secdash-patchd && python3 scripts/patch/patchd.py run`을 한 번 실행합니다.
+
+### 5. 화면 띄우기
+
+화면은 Docker Compose로 띄우고 반드시 로그인 게이트 뒤에 둡니다. `web/docker-compose.example.yml`에 게이트(oauth2-proxy)와 화면 서비스가 함께 들어 있습니다.
+
+```sh
+cd web
+cp docker-compose.example.yml docker-compose.yml
+cp ui.example.json ui.json
+echo "you@example.com" > allowed-emails.txt
+echo "PATCHD_STATE=$HOME/.local/share/secdash-patchd/state" > .env
+```
+
+`gate.env`에는 로그인 제공자(예: GitHub OAuth 앱)에서 받은 값과 쿠키 비밀값을 넣습니다.
+
+```
+OAUTH2_PROXY_CLIENT_ID=<OAuth 앱의 client id>
+OAUTH2_PROXY_CLIENT_SECRET=<OAuth 앱의 client secret>
+OAUTH2_PROXY_COOKIE_SECRET=<python3 -c 'import secrets; print(secrets.token_urlsafe(24))'의 출력>
+```
+
+`docker-compose.yml`의 `patch.example.com`을 화면 주소로 바꾸고 `docker compose up -d`로 띄웁니다. 게이트는 `127.0.0.1:4180`에서 기다리므로 같은 호스트의 리버스 프록시(nginx, Traefik 등)가 HTTPS로 받아 이 주소로 넘기게 합니다. 화면은 `https://patch.example.com/patch`에서 열립니다(경로 `/patch`). 주소 뒤에 `/patch`를 붙이지 않으면 404가 납니다.
+
+`ui.json`의 `devices`는 노드 id(`assets.yml`의 `id`)를 키로 화면 이름과 부제와 아이콘을 정합니다. 예시의 `mgmt`, `edge`, `web1` 등은 자기 노드 id로 바꾸거나 지웁니다. 없는 노드는 id를 그대로 보여 줍니다.
+
+`TRUSTED_PROXY`(게이트 컨테이너의 고정 주소)와 `ALLOWED_ORIGIN`(화면 주소)은 반드시 맞게 넣으십시오. 둘 중 하나라도 비거나 틀리면 화면이 모든 요청을 거절합니다.
 
 ## 설정
 
@@ -140,6 +208,8 @@ web/patch.py  ── 읽기 ──▶  state/*.json   ◀── 쓰기 ──  s
 
 `telegram_env` 파일에 `TELEGRAM_BOT_TOKEN=`과 `TELEGRAM_CHAT_ID=` 두 줄을 넣으면 작업 결과, 새 취약점, 재부팅 승인 요청을 보냅니다. patchd는 메시지를 보내기만 하고 버튼 응답은 받지 않습니다. 승인 버튼을 쓰려면 버튼 응답을 받아 `state/approvals/<요청번호>.json`에 결정을 적는 봇이 따로 있어야 합니다. 봇이 없으면 그 파일을 직접 써도 됩니다.
 
+텔레그램을 설정하지 않으면 알림을 보내지 않고 넘어갑니다. 재부팅 요청도 기록만 남기므로 `state/approvals/<요청번호>.json`에 `{"decision": "approve"}`(또는 `"hold"`)를 써서 승인합니다. 요청번호는 `state/requests.json`과 cron 로그(`state/patchd.log`)에 나옵니다.
+
 ## 테스트
 
 ```sh
@@ -159,6 +229,10 @@ for t in scripts/tests/test_patchd*.py web/test_patch.py; do python3 -I "$t"; do
 ![어두운 테마](docs/screenshots/dark.png)
 
 스크린샷은 가짜 예시 데이터로 찍었습니다.
+
+## 이름에 대해
+
+실행 사본 경로, 환경 변수(`SECDASH_*`), 서버에 남는 단위 이름(`secdash-patch-*`)과 로그 경로(`/var/log/secdash`)의 `secdash`는 이 도구가 처음 만들어진 보안 대시보드 프로젝트의 이름입니다. 이미 돌고 있는 서버와 호환되도록 그대로 둡니다.
 
 ## 라이선스
 

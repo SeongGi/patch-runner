@@ -2,6 +2,8 @@
 
 실행: python3 -I scripts/tests/test_patchd.py
 """
+import contextlib
+import io
 import json
 import os
 import sys
@@ -485,6 +487,83 @@ class NotifyTest(unittest.TestCase):
             patchd.SETTINGS.clear()
             patchd.SETTINGS.update(saved)
 
+    def test_unconfigured_telegram_skips_notify_quietly(self):
+        # 텔레그램 설정이 없으면 알림을 보내지 않고 오류도 아니다. sent는 쓰지 않아 설정 뒤에 다시 알릴 수 있다.
+        def unconfigured():
+            raise patchd.TelegramNotConfigured("없음")
+        send = mock.Mock()
+        with tempfile.TemporaryDirectory() as d:
+            sd = Path(d)
+            (sd / "patch.json").write_text(json.dumps(self.PATCH))
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = patchd.cmd_notify(sd, now=lambda: 1100, send=send, creds_loader=unconfigured)
+            self.assertEqual(rc, 0)
+            self.assertFalse((sd / "notified.json").exists())
+            send.assert_not_called()
+            self.assertIn("[notify] 텔레그램 설정이 없어 알림을 보내지 않습니다 (알릴 일 2건)", out.getvalue())
+            self.assertEqual(err.getvalue(), "")
+
+    def test_unconfigured_telegram_records_reboot_request_as_pending(self):
+        def unconfigured():
+            raise patchd.TelegramNotConfigured("없음")
+        send = mock.Mock()
+        with tempfile.TemporaryDirectory() as d:
+            sd = Path(d)
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = patchd.request_reboots(sd, self.PATCH, 1100, send, unconfigured)
+                again = patchd.request_reboots(sd, self.PATCH, 1200, send, unconfigured)
+            self.assertEqual((rc, again), (0, 0))
+            send.assert_not_called()
+            reqs = json.loads((sd / "requests.json").read_text())["requests"]
+            self.assertEqual(len(reqs), 1)  # 두 번째 호출은 pending이라 건너뛴다.
+            rid, req = next(iter(reqs.items()))
+            self.assertEqual((req["node"], req["status"]), ("web1", "pending"))
+            self.assertIn("[request] web1 재부팅이 필요합니다. 텔레그램 설정이 없어 승인 요청을 보내지 않았습니다. "
+                          "승인하려면 state/approvals/%s.json에 {\"decision\": \"approve\"}를 쓰세요" % rid, out.getvalue())
+            self.assertEqual(err.getvalue(), "")
+
+    def test_other_credential_errors_still_fail_reboot_request(self):
+        def broken():
+            raise ValueError("형식")
+        with tempfile.TemporaryDirectory() as d:
+            sd = Path(d)
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc = patchd.request_reboots(sd, self.PATCH, 1100, mock.Mock(), broken)
+            self.assertEqual(rc, 1)
+            self.assertFalse((sd / "requests.json").exists())
+
+    def test_load_tg_credentials_default_path_missing_is_not_configured(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = {k: v for k, v in os.environ.items() if k != "SECDASH_TG_ENV"}
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.dict(patchd.SETTINGS, {"telegram_env": None}), \
+                    mock.patch.object(patchd, "TG_ENV_DEFAULT", Path(d) / "없는" / "telegram.env"):
+                with self.assertRaises(patchd.TelegramNotConfigured):
+                    patchd.load_tg_credentials()
+                # 기본 경로에 파일이 있으면 읽는다.
+                default = Path(d) / "telegram.env"
+                default.write_text("TELEGRAM_BOT_TOKEN=123:abc\nTELEGRAM_CHAT_ID=4\n")
+                with mock.patch.object(patchd, "TG_ENV_DEFAULT", default):
+                    self.assertEqual(patchd.load_tg_credentials(), ("123:abc", "4"))
+
+    def test_load_tg_credentials_explicit_path_missing_is_an_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            missing = str(Path(d) / "없음.env")
+            env = {k: v for k, v in os.environ.items() if k != "SECDASH_TG_ENV"}
+            with mock.patch.object(patchd, "TG_ENV_DEFAULT", Path(d) / "default.env"):
+                with mock.patch.dict(os.environ, env, clear=True):
+                    with self.assertRaises(FileNotFoundError):
+                        patchd.load_tg_credentials(Path(missing))
+                    with mock.patch.dict(patchd.SETTINGS, {"telegram_env": missing}):
+                        with self.assertRaises(FileNotFoundError):
+                            patchd.load_tg_credentials()
+                with mock.patch.dict(os.environ, {**env, "SECDASH_TG_ENV": missing}, clear=True), \
+                        mock.patch.dict(patchd.SETTINGS, {"telegram_env": None}):
+                    with self.assertRaises(FileNotFoundError):
+                        patchd.load_tg_credentials()
+
     def test_settings_telegram_env_checked(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "patchd.json"
@@ -590,6 +669,18 @@ class ApprovalTest(unittest.TestCase):
 
     def status(self, rid):
         return json.loads((self.sd / "requests.json").read_text())["requests"][rid]["status"]
+
+    def test_approvals_tell_is_silent_without_telegram(self):
+        rid = self.request()
+        self.decide(rid, "approve")
+        def unconfigured():
+            raise patchd.TelegramNotConfigured("없음")
+        self.loader = unconfigured
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.run_approvals()
+        self.assertEqual(self.status(rid), "done")
+        self.assertEqual(err.getvalue(), "")
 
     def test_request_has_buttons_and_is_sent_once(self):
         rid = self.request()

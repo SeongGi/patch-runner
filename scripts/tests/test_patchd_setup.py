@@ -103,6 +103,10 @@ class TmpTest(unittest.TestCase):
         patcher = mock.patch.object(patchd.Path, "home", return_value=Path(self.home))
         patcher.start()
         self.addCleanup(patcher.stop)
+        # key_advice는 os.path.expanduser로 ~를 풀므로 환경 변수 HOME도 가짜 홈으로 바꾼다.
+        env_patcher = mock.patch.dict(os.environ, {"HOME": self.home})
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
         quiet = contextlib.redirect_stderr(io.StringIO())  # 알 수 없는 실패의 로그 줄이 테스트 출력을 채우지 않게 한다.
         quiet.__enter__()
         self.addCleanup(quiet.__exit__, None, None, None)
@@ -467,10 +471,18 @@ class ServerRunTest(TmpTest):
 
     def test_key_failure_without_key_explains_keygen(self):
         r = self.fail_connect(255, PERM_DENIED)
-        self.assertEqual(r["snippets"]["keygen"], 'ssh-keygen -t ed25519 -f ~/.ssh/secdash_web1 -N "" -C secdash-web1')
+        self.assertEqual(r["snippets"]["keygen"], 'ssh-keygen -t ed25519 -f ~/.ssh/patchd_web1 -N "" -C patchd-web1')
         self.assertIsNone(r["snippets"]["ssh_copy_id"])
         self.assertIsNone(r["snippets"]["authorized_key"])
-        self.assertIn("--key ~/.ssh/secdash_web1", self.advice_text(r))
+        self.assertIn("--key ~/.ssh/patchd_web1", self.advice_text(r))
+
+    def test_key_failure_without_key_when_default_key_exists(self):
+        Path(self.dir, "patchd_web1").write_text("PRIVATE\n")
+        r = self.fail_connect(255, PERM_DENIED)
+        self.assertIsNone(r["snippets"]["keygen"])
+        text = self.advice_text(r)
+        self.assertIn("~/.ssh/patchd_web1 키가 이미 있습니다. --key ~/.ssh/patchd_web1 옵션을 붙여 같은 명령을 다시 실행하세요.", text)
+        self.assertNotIn("ssh-keygen", text)
 
     def test_hostkey_advice_default_port(self):
         r = self.fail_connect(255, "Host key verification failed.\n")
@@ -479,12 +491,14 @@ class ServerRunTest(TmpTest):
         self.assertIn("ssh-keyscan -t ed25519 203.0.113.10 | ssh-keygen -lf -", text)
         self.assertIn("  ssh deploy@203.0.113.10", text)
         self.assertIn("ssh-keygen -R 203.0.113.10", text)
+        self.assertIn("  ssh-keyscan -t ed25519 203.0.113.10 >> ~/.ssh/known_hosts", text)
         self.assertNotIn("-p ", text)
 
     def test_hostkey_advice_custom_port_and_key(self):
         r = self.fail_connect(255, "Host key verification failed.\n", port="2222", key=self.key)
         text = self.advice_text(r)
         self.assertIn("ssh-keyscan -p 2222 -t ed25519 203.0.113.10", text)
+        self.assertIn("  ssh-keyscan -p 2222 -t ed25519 203.0.113.10 >> ~/.ssh/known_hosts", text)
         self.assertIn("ssh -p 2222 -i %s deploy@203.0.113.10" % self.key, text)
         self.assertIn("ssh-keygen -R '[203.0.113.10]:2222'", text)
 
@@ -590,6 +604,24 @@ class ServerRunTest(TmpTest):
         r, _ = self.run_setup(FakeRunner(setup=(0, setup_out(systemd_run="no", pkg="none"), "")))
         self.assertEqual(statuses(r)["systemd_run"], "fail")
         self.assertEqual(statuses(r)["pkg"], "fail")
+
+    def test_systemd_run_failure_has_advice(self):
+        r, _ = self.run_setup(FakeRunner(setup=(0, setup_out(systemd_run="no"), "")))
+        adv = {a["check"]: a["lines"] for a in r["advice"]}
+        self.assertIn("systemd_run", adv)
+        self.assertIn("systemd가 도는 리눅스 서버가 필요합니다", adv["systemd_run"][0])
+        self.assertIn("systemctl --version", adv["systemd_run"][1])
+        self.assertNotIn("pkg", adv)
+
+    def test_pkg_none_has_advice(self):
+        r, _ = self.run_setup(FakeRunner(setup=(0, setup_out(pkg="none"), "")))
+        adv = {a["check"]: a["lines"] for a in r["advice"]}
+        self.assertEqual(adv["pkg"], ["patchd는 apt(Debian, Ubuntu)와 dnf(RHEL, Oracle Linux 계열) 서버만 지원합니다."])
+        self.assertNotIn("systemd_run", adv)
+
+    def test_passing_checks_have_no_systemd_or_pkg_advice(self):
+        r, _ = self.run_setup()
+        self.assertEqual([a["check"] for a in r["advice"]], [])
 
     def test_docker_states(self):
         cases = {"absent": ("na", "없음"), "ok 0": ("pass", "컨테이너 0개"), "ok 7": ("pass", "컨테이너 7개"),
@@ -991,7 +1023,7 @@ class OutputTest(TmpTest):
         self.assertEqual(rc, 1)
         self.assertRegex(out, r"  - 접속 계정\s+건너뜀")
         self.assertIn("  ✗ SSH 접속", out)
-        self.assertIn("ssh-keygen -t ed25519 -f ~/.ssh/secdash_web1", out)
+        self.assertIn("ssh-keygen -t ed25519 -f ~/.ssh/patchd_web1", out)
 
     def test_json_output_has_design_keys(self):
         rc, out, _ = run_cmd(args(json=True, key=self.key, port="2222"), runner=FakeRunner(), alias_of=FOUND,
