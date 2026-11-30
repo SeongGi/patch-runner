@@ -228,7 +228,7 @@ for t in scripts/tests/test_patchd*.py web/test_patch.py; do python3 -I "$t"; do
 
 ![어두운 테마](docs/screenshots/dark.png)
 
-스크린샷은 가짜 예시 데이터로 찍었습니다.
+스크린샷은 더미 데이터로 찍었습니다.
 
 ## 이름에 대해
 
