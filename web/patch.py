@@ -1,0 +1,474 @@
+"""패치 화면 서버. 로그인 게이트(oauth2-proxy 등) 뒤에서만 열린다.
+
+patchd가 쓴 상태 파일(patch.json, kev.json, images.json, jobs.json)을 읽어 화면에 보여 주고
+버튼으로 들어온 패치 요청을 REQUEST_DIR에 요청 파일 하나로 남긴다. 실제 실행은 관리 호스트 cron의 patchd가 한다.
+이 서버는 SSH 키와 Docker 소켓을 갖지 않으며 표준 라이브러리만 쓴다.
+"""
+import json
+import os
+import pathlib
+import re
+import secrets
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PREFIX = "/patch"
+PAGE = pathlib.Path(__file__).with_name("patch.html")
+MAX_BODY = 4096
+MAX_STATE_BYTES = 5_000_000
+ACTIONS = ("rescan", "os_security", "os_all", "reboot", "image_update", "vuln_ack", "vuln_unack")
+IMAGE_OK = ("update_available", "up_to_date", "unknown", "rate_limited")
+CVE_RE = re.compile(r"^CVE-[0-9]{4}-[0-9]{4,}$")
+NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
+REQUEST_FILE_RE = re.compile(r"^[0-9a-f]{12}\.json$")
+ACTIVE_JOB = ("queued", "running")
+VULN_ACTIONS = ("vuln_ack", "vuln_unack")
+REQUEST_MAX_AGE = 3600
+
+# 응답에 쓰는 문구는 아래 목록으로 정해 둔다. 안의 값(오류 내용 등)은 응답에 싣지 않는다.
+MSG_FORBIDDEN = "허용되지 않은 접근입니다."
+MSG_NO_EMAIL = "로그인한 계정을 확인하지 못했습니다."
+MSG_BAD_EMAIL = "허용되지 않은 계정입니다."
+MSG_ORIGIN = "요청 출처가 올바르지 않습니다."
+MSG_CTYPE = "JSON 형식으로 보내야 합니다."
+MSG_LENGTH = "본문 길이가 필요합니다."
+MSG_TOO_BIG = "요청이 너무 큽니다."
+MSG_FORMAT = "요청 형식이 올바르지 않습니다."
+MSG_ACTION = "알 수 없는 동작입니다."
+MSG_TARGET = "대상을 찾을 수 없습니다."
+MSG_CONTAINER = "컨테이너를 찾을 수 없습니다."
+MSG_DISABLED = "지금은 이 동작을 요청할 수 없습니다."
+MSG_CVE = "취약점을 찾을 수 없습니다."
+MSG_ACKED = "이미 조치함으로 표시되어 있습니다."
+MSG_NOT_ACKED = "조치함으로 표시되어 있지 않습니다."
+MSG_DUP = "같은 요청이 이미 대기 중이거나 실행 중입니다."
+MSG_SAVE = "요청을 저장하지 못했습니다."
+MSG_NOT_FOUND = "찾을 수 없습니다."
+
+# 중복 확인과 파일 쓰기를 한 덩어리로 묶어 같은 요청이 동시에 두 번 들어와도 하나만 남게 한다.
+WRITE_LOCK = threading.Lock()
+
+
+class Config:
+    def __init__(
+        self,
+        state_dir="/state",
+        request_dir="/state/web-requests",
+        allowed_emails_file="/allowed-emails.txt",
+        trusted_proxy=(),
+        allowed_origin="",
+        ui_config="/app/ui.json",
+    ):
+        self.state_dir = pathlib.Path(state_dir)
+        self.request_dir = pathlib.Path(request_dir)
+        self.allowed_emails_file = pathlib.Path(allowed_emails_file)
+        self.trusted_proxy = tuple(trusted_proxy)
+        self.allowed_origin = allowed_origin
+        self.ui_config = pathlib.Path(ui_config)
+
+    @classmethod
+    def from_env(cls):
+        env = os.environ
+        proxies = [p.strip() for p in env.get("TRUSTED_PROXY", "").split(",") if p.strip()]
+        return cls(
+            state_dir=env.get("STATE_DIR", "/state"),
+            request_dir=env.get("REQUEST_DIR", "/state/web-requests"),
+            allowed_emails_file=env.get("ALLOWED_EMAILS_FILE", "/allowed-emails.txt"),
+            trusted_proxy=proxies,
+            allowed_origin=env.get("ALLOWED_ORIGIN", ""),
+            ui_config=env.get("UI_CONFIG", "/app/ui.json"),
+        )
+
+    def warnings(self):
+        """안전한 쪽으로 실패하는 빈 설정을 알리는 경고 문구 목록이다."""
+        found = []
+        if not self.trusted_proxy:
+            found.append("TRUSTED_PROXY가 비어 있어 모든 요청을 거절합니다.")
+        if not self.allowed_origin:
+            found.append("ALLOWED_ORIGIN이 비어 있어 모든 POST 요청을 거절합니다.")
+        return found
+
+
+def read_json(path, limit=MAX_STATE_BYTES):
+    """JSON 객체 파일을 읽는다. 없거나 깨졌거나 객체가 아니면 None이다."""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(limit + 1)
+        if len(data) > limit:
+            return None
+        obj = json.loads(data.decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def load_allowed(cfg):
+    """허용 이메일 파일에서 소문자 집합을 만든다. 빈 줄과 # 줄은 건너뛴다."""
+    try:
+        text = cfg.allowed_emails_file.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return set()
+    result = set()
+    for line in text.splitlines():
+        line = line.strip().lower()
+        if line and not line.startswith("#"):
+            result.add(line)
+    return result
+
+
+def text_or_empty(value):
+    return value if isinstance(value, str) else ""
+
+
+def request_key(item):
+    return (
+        text_or_empty(item.get("action")),
+        text_or_empty(item.get("target")),
+        text_or_empty(item.get("project")),
+        text_or_empty(item.get("service")),
+        text_or_empty(item.get("cve")),
+    )
+
+
+def pending_requests(cfg):
+    """대기 중인 요청 파일을 id, action, target, project, service, cve만 골라 돌려준다."""
+    try:
+        names = sorted(n for n in os.listdir(cfg.request_dir) if REQUEST_FILE_RE.match(n))[:100]
+    except OSError:
+        return []
+    found = []
+    now = time.time()
+    for name in names:
+        try:
+            # patchd가 지우지 못하고 남은 오래된 파일 때문에 버튼이 계속 꺼지지 않게 1시간 넘은 것은 뺀다.
+            if now - os.lstat(cfg.request_dir / name).st_mtime > REQUEST_MAX_AGE:
+                continue
+        except OSError:
+            continue
+        data = read_json(cfg.request_dir / name, MAX_BODY)
+        if data is None or data.get("id") != name[:-5] or data.get("action") not in ACTIONS:
+            continue
+        created = data.get("created")
+        found.append(
+            (
+                created if isinstance(created, (int, float)) else 0,
+                {
+                    "id": data["id"],
+                    "action": data["action"],
+                    "target": text_or_empty(data.get("target")),
+                    "project": text_or_empty(data.get("project")),
+                    "service": text_or_empty(data.get("service")),
+                    "cve": text_or_empty(data.get("cve")),
+                },
+            )
+        )
+    found.sort(key=lambda pair: pair[0])
+    return [item for _, item in found]
+
+
+def read_ui(cfg):
+    """화면 설정 파일(장비 이름, 앱 이름, 주의 문구)을 읽는다. 없거나 깨졌거나 크면 빈 객체다."""
+    return read_json(cfg.ui_config) or {}
+
+
+def build_status(cfg, email):
+    return {
+        "now": int(time.time()),
+        "email": email,
+        "patch": read_json(cfg.state_dir / "patch.json"),
+        "kev": read_json(cfg.state_dir / "kev.json"),
+        "images": read_json(cfg.state_dir / "images.json"),
+        "jobs": read_json(cfg.state_dir / "jobs.json"),
+        "acks": read_json(cfg.state_dir / "vuln-acks.json"),
+        "versions": read_json(cfg.state_dir / "versions.json"),
+        "requests": pending_requests(cfg),
+        "ui": read_ui(cfg),
+    }
+
+
+def validate(payload, patch, images, kev=None, acks=None):
+    """요청을 지금 상태 파일과 버튼 활성 규칙에 맞춰 검사한다. 통과하면 (None, 정리한 요청)을 돌려준다."""
+    if not isinstance(payload, dict):
+        return (400, MSG_FORMAT), None
+    action = payload.get("action")
+    target = payload.get("target")
+    if not isinstance(action, str) or action not in ACTIONS:
+        return (400, MSG_ACTION), None
+    allowed_keys = {"action", "target"}
+    if action == "image_update":
+        allowed_keys |= {"project", "service"}
+    if action in VULN_ACTIONS:
+        allowed_keys |= {"cve"}
+    if set(payload) - allowed_keys or not isinstance(target, str):
+        return (400, MSG_FORMAT), None
+    clean = {"action": action, "target": target}
+
+    if action == "rescan":
+        if target != "all":
+            return (400, MSG_TARGET), None
+        return None, clean
+
+    if action in VULN_ACTIONS:
+        cve = payload.get("cve")
+        if not (isinstance(cve, str) and CVE_RE.match(cve)):
+            return (400, MSG_FORMAT), None
+        items = (kev or {}).get("items")
+        item = next((k for k in (items if isinstance(items, list) else []) if isinstance(k, dict) and k.get("cve") == cve), None)
+        if item is None:
+            return (400, MSG_CVE), None
+        nodes = item.get("nodes")
+        if not (isinstance(nodes, list) and target in nodes):
+            return (400, MSG_TARGET), None
+        acked = isinstance((acks or {}).get("acks"), dict) and (target + "|" + cve) in acks["acks"]
+        if action == "vuln_ack" and acked:
+            return (409, MSG_ACKED), None
+        if action == "vuln_unack" and not acked:
+            return (400, MSG_NOT_ACKED), None
+        clean["cve"] = cve
+        return None, clean
+
+    if action == "image_update":
+        project = payload.get("project")
+        service = payload.get("service")
+        if not (isinstance(project, str) and NAME_RE.match(project) and isinstance(service, str) and NAME_RE.match(service)):
+            return (400, MSG_FORMAT), None
+        nodes = (images or {}).get("nodes")
+        node = nodes.get(target) if isinstance(nodes, dict) else None
+        if not isinstance(node, dict):
+            return (400, MSG_TARGET), None
+        containers = node.get("containers")
+        found = [
+            c
+            for c in (containers if isinstance(containers, list) else [])
+            if isinstance(c, dict) and c.get("project") == project and c.get("service") == service
+        ]
+        if not found:
+            return (400, MSG_CONTAINER), None
+        if not any(c.get("status") in IMAGE_OK for c in found):
+            return (400, MSG_DISABLED), None
+        clean["project"] = project
+        clean["service"] = service
+        return None, clean
+
+    nodes = (patch or {}).get("nodes")
+    node = nodes.get(target) if isinstance(nodes, dict) else None
+    if not isinstance(node, dict):
+        return (400, MSG_TARGET), None
+    if node.get("scan_ok") is not True:
+        return (400, MSG_DISABLED), None
+    if action == "os_security" and node.get("os") == "apt":
+        if node.get("uu_installed") is not True or node.get("auto_reboot") is True:
+            return (400, MSG_DISABLED), None
+    return None, clean
+
+
+def is_duplicate(clean, cfg, jobs):
+    key = request_key(clean)
+    if any(request_key(item) == key for item in pending_requests(cfg)):
+        return True
+    items = (jobs or {}).get("jobs")
+    for job in items if isinstance(items, list) else []:
+        if isinstance(job, dict) and job.get("status") in ACTIVE_JOB and request_key(job) == key:
+            return True
+    return False
+
+
+def write_request(cfg, email, clean):
+    """요청 파일을 임시 파일에 쓴 뒤 이름을 바꿔 놓는다. 만든 요청 번호를 돌려준다."""
+    directory = cfg.request_dir
+    for _ in range(10):
+        request_id = secrets.token_hex(6)
+        final = directory / (request_id + ".json")
+        if not final.exists():
+            break
+    else:
+        raise OSError("요청 번호를 만들지 못했습니다")
+    record = {"id": request_id}
+    record.update(clean)
+    record["email"] = email
+    record["created"] = int(time.time())
+    fd, tmp = tempfile.mkstemp(dir=str(directory), prefix=".req-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False))
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, final)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return request_id
+
+
+class Handler(BaseHTTPRequestHandler):
+    config = Config()
+    timeout = 15
+    server_version = "patch"
+    sys_version = ""
+    _log_email = "-"
+    _log_note = ""
+
+    # 응답 보내기
+
+    def end_headers(self):
+        self.send_header("Content-Security-Policy", "frame-ancestors 'self'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def _send(self, code, body, ctype, note=""):
+        data = body if isinstance(body, bytes) else body.encode("utf-8")
+        self._log_note = note
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def _json(self, code, obj, note=""):
+        self._send(code, json.dumps(obj, ensure_ascii=False), "application/json; charset=utf-8", note)
+
+    def _error(self, code, message, note):
+        self._json(code, {"error": message}, note)
+
+    def _redirect(self, location):
+        self._log_note = "이동"
+        self.send_response(301)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    # 요청 확인
+
+    def _path(self):
+        """접두사를 뗀 경로를 돌려준다. 접두사가 아니면 None, 슬래시 없는 접두사는 빈 문자열이다."""
+        path = self.path.split("?", 1)[0].split("#", 1)[0]
+        if path == PREFIX:
+            return ""
+        if path.startswith(PREFIX + "/"):
+            return path[len(PREFIX):]
+        return None
+
+    def _trusted(self):
+        ip = self.client_address[0]
+        if ip.startswith("::ffff:"):
+            ip = ip[7:]
+        return ip in self.config.trusted_proxy
+
+    def _guard(self, need_email):
+        """게이트를 지난 요청인지 확인한다. 통과하면 이메일(필요 없으면 빈 문자열)을 돌려주고 막으면 응답을 보내고 None이다."""
+        if not self._trusted():
+            self._error(403, MSG_FORBIDDEN, "거절:신뢰하지 않는 주소")
+            return None
+        email = (self.headers.get("X-Forwarded-Email") or "").strip().lower()
+        self._log_email = re.sub(r"[^\x21-\x7e]", "?", email)[:80] or "-"
+        if not need_email:
+            return email
+        if not email:
+            self._error(403, MSG_NO_EMAIL, "거절:이메일 없음")
+            return None
+        if email not in load_allowed(self.config):
+            self._error(403, MSG_BAD_EMAIL, "거절:허용 안 된 이메일")
+            return None
+        return email
+
+    def do_GET(self):  # noqa: N802
+        path = self._path()
+        # 상태 정보와 화면은 게이트 밖으로 새면 안 되므로 경로와 상관없이 신뢰 주소부터 본다.
+        email = self._guard(need_email=path == "/api/status")
+        if email is None:
+            return
+        if path == "":
+            self._redirect(PREFIX + "/")
+        elif path == "/":
+            try:
+                page = PAGE.read_bytes()
+            except OSError:
+                self._error(500, MSG_SAVE, "오류:화면 파일")
+                return
+            self._send(200, page, "text/html; charset=utf-8", "화면")
+        elif path == "/api/status":
+            self._json(200, build_status(self.config, email), "상태")
+        else:
+            self._error(404, MSG_NOT_FOUND, "없는 경로")
+
+    def do_POST(self):  # noqa: N802
+        path = self._path()
+        email = self._guard(need_email=True)
+        if email is None:
+            return
+        if path != "/api/request":
+            self._error(404, MSG_NOT_FOUND, "없는 경로")
+            return
+        cfg = self.config
+        if not cfg.allowed_origin or self.headers.get("Origin") != cfg.allowed_origin:
+            self._error(403, MSG_ORIGIN, "거절:Origin")
+            return
+        if not (self.headers.get("Content-Type") or "").strip().lower().startswith("application/json"):
+            self._error(415, MSG_CTYPE, "거절:Content-Type")
+            return
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            self._error(411, MSG_LENGTH, "거절:길이 없음")
+            return
+        try:
+            length = int(raw_length)
+        except ValueError:
+            self._error(400, MSG_FORMAT, "거절:길이 형식")
+            return
+        if length < 0:
+            self._error(400, MSG_FORMAT, "거절:길이 형식")
+            return
+        if length > MAX_BODY:
+            self._error(413, MSG_TOO_BIG, "거절:4KB 초과")
+            return
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (ValueError, RecursionError):
+            self._error(400, MSG_FORMAT, "거절:JSON 오류")
+            return
+        with WRITE_LOCK:
+            problem, clean = validate(
+                payload, read_json(cfg.state_dir / "patch.json"), read_json(cfg.state_dir / "images.json"),
+                read_json(cfg.state_dir / "kev.json"), read_json(cfg.state_dir / "vuln-acks.json"))
+            if problem is not None:
+                self._error(problem[0], problem[1], "거절:검증")
+                return
+            if is_duplicate(clean, cfg, read_json(cfg.state_dir / "jobs.json")):
+                self._error(409, MSG_DUP, "거절:중복")
+                return
+            try:
+                request_id = write_request(cfg, email, clean)
+            except OSError:
+                self._error(500, MSG_SAVE, "오류:저장")
+                return
+        self._json(201, {"ok": True, "id": request_id}, "접수 " + request_id)
+
+    # 로그: 시각, 이메일, 경로, 결과를 한 줄로 표준 출력에 남긴다.
+
+    def log_request(self, code="-", size="-"):
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        path = re.sub(r"[^\x21-\x7e]", "?", self.path.split("?", 1)[0])[:120]
+        print("%s %s %s %s %s %s" % (stamp, self._log_email, self.command, path, code, self._log_note), flush=True)
+
+    def log_message(self, fmt, *args):  # noqa: A002
+        sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+
+
+def make_server(cfg, host="0.0.0.0", port=8080):
+    handler = type("BoundHandler", (Handler,), {"config": cfg})
+    server_class = type("PatchServer", (ThreadingHTTPServer,), {"request_queue_size": 64, "daemon_threads": True})
+    return server_class((host, port), handler)
+
+
+if __name__ == "__main__":
+    _cfg = Config.from_env()
+    for _line in _cfg.warnings():
+        print("경고: " + _line, file=sys.stderr, flush=True)
+    make_server(_cfg, "0.0.0.0", int(os.environ.get("PORT", "8080"))).serve_forever()

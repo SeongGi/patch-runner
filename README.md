@@ -1,0 +1,165 @@
+# patch-runner
+
+작은 서버 몇 대(홈랩, 개인 클라우드)의 OS 패치와 컨테이너 이미지 갱신을 웹 화면의 버튼으로 실행합니다. 화면은 요청만 남기고 실제 실행은 관리 호스트 한 대의 cron이 고정된 명령으로 합니다. 컨테이너 갱신은 실패하면 자동으로 되돌립니다.
+
+![장비 카드와 진행 중인 작업](docs/screenshots/overview.png)
+
+## 무엇을 하나요
+
+**조회**
+- SSH로 각 서버의 보류 중인 보안 업데이트와 일반 업데이트, 재부팅 필요 여부, 자동 업데이트 엔진(unattended-upgrades, dnf-automatic)의 상태를 읽습니다. 조회에는 읽기 전용 명령만 씁니다.
+- 컨테이너마다 레지스트리의 새 이미지가 있는지 digest로 비교합니다. 직접 빌드한 이미지, digest로 고정한 이미지, compose 밖에서 띄운 컨테이너는 이유와 함께 따로 표시하고 갱신 버튼을 주지 않습니다.
+- CISA KEV(실제 공격에 쓰인 취약점 목록)의 최근 항목을 받아 장비에 있는 소프트웨어와 맞춰 봅니다. Synology DSM은 장비 버전을 읽어 NVD의 수정 버전과 비교합니다.
+
+**실행** (화면 버튼 → 요청 파일 → 큐에서 하나씩)
+- OS 보안 업데이트, 전체 업데이트, 재부팅
+- 컨테이너 이미지 갱신: 롤백 태그 → 새 이미지 받기 → 다시 띄우기 → 상태와 도메인 확인 → 나쁘면 되돌리기
+- 전체 다시 조회, 취약점 "조치함" 표시
+
+**진행 표시**: 단계, 백분율, 로그 끝 줄, 경과 시간을 2초마다 갱신합니다.
+
+## 구조
+
+```
+브라우저
+  │ HTTPS
+  ▼
+로그인 게이트 (예: oauth2-proxy)      ← 허용한 계정만 지나갑니다
+  │ 고정 내부 주소에서 X-Forwarded-Email 헤더와 함께
+  ▼
+web/patch.py  ── 읽기 ──▶  state/*.json   ◀── 쓰기 ──  scripts/patch/patchd.py (cron)
+  │                                                         │
+  └── 쓰기 ──▶  state/web-requests/<id>.json  ── 읽기 ──────┘
+                                                            │ SSH (키는 관리 호스트에만)
+                                                            ▼
+                                                   서버들 (apt 또는 dnf, systemd)
+```
+
+- `scripts/patch/patchd.py`: 조회, 알림, 요청 실행을 모두 맡는 한 파일입니다. 표준 라이브러리만 씁니다.
+- `web/patch.py`: 상태 파일을 읽어 화면에 주고 버튼 요청을 요청 파일 하나로 남깁니다. 서버에 접속하지 않습니다.
+- `web/patch.html`: 화면 한 장입니다. 외부 스크립트나 글꼴을 쓰지 않습니다.
+
+## 보안 설계
+
+이 도구는 서버 여러 대에 root로 명령을 내리는 경로를 웹에 연결합니다. 그래서 다음 원칙으로 만들었습니다.
+
+1. **화면에는 실행 권한이 없습니다.** `patch.py`는 요청 파일을 쓰는 것 말고는 아무것도 하지 않습니다. 웹 컨테이너가 뚫려도 SSH 키와 Docker 소켓은 그 안에 없습니다.
+2. **명령은 코드에 고정돼 있습니다.** 서버에서 도는 본문은 모두 `patchd.py` 안의 상수입니다. 요청에서 읽는 값은 동작 이름과 대상 같은 정해진 값뿐이고 정규식과 지금 상태 파일에 대조한 뒤에만 씁니다. 버튼이 꺼져 있어야 할 요청(예: 보류 업데이트가 없는 서버의 업데이트)은 서버 쪽에서 다시 거절합니다.
+3. **게이트를 믿되 한 번 더 확인합니다.** `patch.py`는 신뢰하는 프록시 주소에서 온 요청만 받습니다. 게이트가 넘긴 이메일은 자기 허용 목록과 다시 대조하고 POST는 Origin을 확인합니다. 게이트 설정에 "모든 도메인 허용" 같은 값이 섞여 허용 목록이 무시되는 실수가 실제로 있었기 때문입니다. 신뢰 주소나 허용 출처를 설정하지 않으면 모든 요청을 거절합니다.
+4. **실패하면 되돌립니다.** 컨테이너 갱신은 이전 이미지에 롤백 태그를 붙인 뒤 시작하고, 다시 띄운 뒤 상태와 헬스체크와 연결된 도메인 응답을 확인해 나쁘면 이전 이미지로 되돌립니다. OS 패키지는 자동으로 되돌리지 않으며 화면이 이 점을 확인 창에 적습니다.
+5. **재부팅은 승인을 받습니다.** 재부팅 요청은 바로 실행하지 않고 승인 파일(`state/approvals/`)이 생긴 뒤에 실행합니다. 텔레그램 봇을 쓰면 버튼으로 승인할 수 있고 봇 없이 파일을 직접 써도 됩니다.
+6. **원격 출력은 그대로 보여 주지 않습니다.** 서버에서 온 글은 정해진 형식에 맞는 것만 상태 파일과 화면에 들어갑니다. 화면은 모든 값을 `textContent`로만 넣습니다.
+7. **화면 접속에 관련된 컨테이너는 경고합니다.** 게이트, 리버스 프록시, 대시보드처럼 갱신하는 동안 화면이 끊길 수 있는 컨테이너는 주의 표시를 붙입니다. 화면이 끊겨도 작업과 되돌리기는 관리 호스트에서 끝까지 진행됩니다.
+
+### 알아 두어야 할 위험
+
+- patchd는 고정 스크립트를 `systemd-run`으로 root 권한으로 실행합니다. 그래서 서버의 sudo 권한을 명령 몇 개로 좁혀도 실질적으로 root와 같습니다. `setup`이 안내하는 sudoers 줄(`<계정> ALL=(root) NOPASSWD: ALL`)은 이 사실을 숨기지 않으려고 그렇게 씁니다.
+- 결국 **관리 호스트와 그 SSH 키가 모든 서버의 root 열쇠**입니다. 키는 암호 없는 전용 키를 관리 호스트 한 대에만 두고, 관리 호스트는 외부에 포트를 열지 않는 것을 권합니다.
+- 화면은 반드시 로그인 게이트 뒤에 두십시오. `patch.py` 자체에는 로그인 기능이 없습니다.
+
+## 요구 사항
+
+- 관리 호스트: macOS 또는 Linux, Python 3.9 이상, OpenSSH 클라이언트, cron. 컨테이너 갱신과 화면을 쓰려면 Docker와 Docker Compose.
+- 서버: apt(Debian, Ubuntu) 또는 dnf(Oracle Linux, RHEL 계열) 리눅스, systemd, 암호 없는 sudo.
+- 화면: 이메일 헤더를 넘겨 주는 로그인 게이트(예: oauth2-proxy)와 리버스 프록시.
+
+## 설치
+
+1. 저장소를 받습니다.
+   ```sh
+   git clone https://github.com/SeongGi/patch-runner.git
+   cd patch-runner
+   ```
+2. 장비 목록과 설정을 만듭니다.
+   ```sh
+   cp config/assets.example.yml config/assets.yml
+   cp config/patchd.example.json config/patchd.json   # 선택
+   ```
+3. 서버를 하나씩 연결합니다. `setup`은 서버나 설정 파일에 아무것도 쓰지 않고 점검 결과와 고칠 방법만 출력합니다.
+   ```sh
+   python3 scripts/patch/patchd.py setup --id web1 --ssh deploy@203.0.113.21 --key ~/.ssh/patchd_web1
+   ```
+   ```
+   서버 연동 점검: web1 (deploy@203.0.113.21)
+     ✓ SSH 접속            deploy@203.0.113.21
+     ✓ 접속 계정           deploy
+     ✓ 키 암호             암호 없는 키
+     ✓ 암호 없는 sudo
+     ✓ systemd-run
+     ✓ 패키지 관리자       apt (Ubuntu 24.04.1 LTS, x86_64)
+     - Docker              없음(해당 없음)
+     ✓ patchd 조회         보안 2, 일반 14, 자동 업데이트 켜짐, 재부팅 필요 없음
+     ✓ 접속 별칭           별칭 web1 접속 확인
+   ```
+   실패한 항목이 있으면 공개 키 등록 명령, sudoers 줄과 넣는 명령, `~/.ssh/config`의 Host 묶음을 함께 출력합니다. 끝에 나온 노드 조각을 `config/assets.yml`에 넣습니다. `--json`을 붙이면 같은 결과를 JSON으로 냅니다.
+4. cron에 등록합니다. 매일 04:40 조회와 알림, 5분마다 승인 처리, 매분 화면 요청 실행이 등록됩니다.
+   ```sh
+   scripts/patch/install-cron.sh
+   ```
+   macOS의 cron은 데스크톱 같은 보호 폴더를 읽지 못하므로 스크립트가 실행 사본을 `~/.local/share/secdash-patchd`에 만들어 거기서 돌립니다. 설정을 고친 뒤에는 `install-cron.sh --sync`로 사본을 맞춥니다.
+5. 화면을 띄웁니다. `web/docker-compose.example.yml`을 참고해 게이트 뒤에 붙입니다.
+   ```sh
+   cp web/ui.example.json web/ui.json
+   echo "you@example.com" > web/allowed-emails.txt
+   ```
+   `TRUSTED_PROXY`(게이트 컨테이너의 고정 주소)와 `ALLOWED_ORIGIN`(화면 주소)을 반드시 넣으십시오. 둘 중 하나라도 없으면 모든 요청을 거절합니다.
+
+## 설정
+
+**`config/assets.yml`**: 장비 목록입니다. 노드마다 `id`, `ssh`(계정@주소)를 적고 필요하면 켜지는 시간(`schedule`)과 장비 버전 읽기(`version_probe`)를 적습니다. `software`는 KEV 항목과 맞춰 볼 제품 이름이고 `domains`는 갱신 뒤 응답을 확인할 도메인입니다. 예시 파일의 주석을 보십시오.
+
+**`config/patchd.json`** (선택)
+
+| 키 | 뜻 | 기본값 |
+|---|---|---|
+| `local_node` | patchd가 도는 호스트 자신의 노드 id. 이 노드의 컨테이너는 SSH 없이 로컬 Docker로 다룹니다. | `null` |
+| `proxy_node` | 모든 도메인이 지나는 리버스 프록시 노드 id. 이 노드를 재부팅하면 모든 도메인의 응답을 확인합니다. | `null` |
+| `timezone` | `schedule`에 시간대가 없을 때 쓰는 시간대 | `"UTC"` |
+| `cli_image` | 컨테이너 안에서 compose를 돌릴 때 쓰는 docker CLI 이미지(digest 고정 권장) | 코드의 기본값 |
+| `caution.name_prefixes`, `caution.image_contains` | 화면 접속에 관련된 컨테이너를 고르는 규칙 | 빈 목록 |
+| `telegram_env` | 텔레그램 봇 토큰과 chat id를 담은 파일 경로 | `~/.config/patch-runner/telegram.env` |
+| `health_units` | 재부팅 전후에 상태를 비교할 systemd 유닛 이름 목록(최대 10개) | 빈 목록 |
+| `health_nft_table` | 재부팅 전후에 있는지 비교할 nft `inet` 표 이름. 없으면 이 점검을 하지 않습니다. | `null` |
+
+**`web/ui.json`** (선택): 화면에 보일 장비 이름과 부제와 아이콘, 앱 표시 이름, 주의 문구, 관리 호스트 이름입니다. 없으면 노드 id와 컨테이너 이름을 그대로 보여 줍니다.
+
+## 명령
+
+| 명령 | 하는 일 |
+|---|---|
+| `patchd.py scan` | 서버 패치 상태를 조회합니다 |
+| `patchd.py images` | 컨테이너 이미지의 새 버전을 조회합니다 |
+| `patchd.py kev` | CISA KEV를 받습니다 |
+| `patchd.py run` | scan, kev, images, notify를 차례로 합니다(매일 cron) |
+| `patchd.py jobs` | 화면 요청을 큐로 옮기고 하나씩 실행합니다(매분 cron) |
+| `patchd.py approvals` | 재부팅 승인 파일을 처리합니다(5분마다 cron) |
+| `patchd.py notify [--dry-run]` | 알릴 일을 텔레그램으로 보냅니다 |
+| `patchd.py setup` | 새 서버 연결을 점검합니다 |
+
+## 텔레그램 (선택)
+
+`telegram_env` 파일에 `TELEGRAM_BOT_TOKEN=`과 `TELEGRAM_CHAT_ID=` 두 줄을 넣으면 작업 결과, 새 취약점, 재부팅 승인 요청을 보냅니다. patchd는 메시지를 보내기만 하고 버튼 응답은 받지 않습니다. 승인 버튼을 쓰려면 버튼 응답을 받아 `state/approvals/<요청번호>.json`에 결정을 적는 봇이 따로 있어야 합니다. 봇이 없으면 그 파일을 직접 써도 됩니다.
+
+## 테스트
+
+```sh
+for t in scripts/tests/test_patchd*.py web/test_patch.py; do python3 -I "$t"; done
+```
+
+테스트는 SSH와 네트워크를 모두 가짜로 바꿔 돌립니다.
+
+## 스크린샷
+
+| 확인 창 | 휴대폰 |
+|---|---|
+| ![확인 창](docs/screenshots/modal.png) | ![휴대폰 화면](docs/screenshots/mobile.png) |
+
+시스템이 어두운 모드면 화면도 어두운 테마로 바뀝니다.
+
+![어두운 테마](docs/screenshots/dark.png)
+
+스크린샷은 가짜 예시 데이터로 찍었습니다.
+
+## 라이선스
+
+MIT

@@ -1,0 +1,64 @@
+# patchd가 읽는 자산 목록의 예시다. 이 파일을 config/assets.yml로 복사해 자기 환경 값으로 고친다.
+# patchd는 PyYAML 없이 필요한 부분만 읽는 작은 해석기를 쓰므로 아래 모양을 그대로 지킨다.
+# 노드는 블록 형식이고 software와 domains는 한 줄 흐름 매핑(`- {...}`) 형식이다.
+# 이 예시의 주소는 모두 문서용 대역(RFC 5737)이다.
+
+# nodes: 패치 대상 서버 목록이다.
+#   id        영문 소문자와 숫자와 하이픈으로 된 노드 이름이다(최대 32자). 화면과 도메인 점검이 이 이름으로 노드를 가리킨다.
+#   title     화면에 보일 이름이다.
+#   kind      server와 cloud와 network와 device 같은 분류다. patchd는 값을 따지지 않는다.
+#   ssh       `계정@주소` 형식이다. 이 값이 있는 노드만 patchd가 SSH로 점검하고 패치한다.
+#   address   노드 주소다.
+#   schedule  꺼 두는 시간이 있는 노드에 쓴다. 이 시간 밖에는 점검과 도메인 확인을 하지 않는다.
+#   version_probe  SSH로 패치하지 않고 제품 버전만 읽는 노드다. kind는 synology_dsm만 지원한다.
+nodes:
+  # 리버스 프록시 노드다. config/patchd.json의 proxy_node가 이 id를 가리킨다.
+  - id: edge
+    title: 리버스 프록시
+    subtitle: nginx
+    kind: server
+    address: 192.0.2.10
+    ssh: admin@192.0.2.10
+
+  # Ubuntu 서버다.
+  - id: web1
+    title: 웹 서버
+    subtitle: Ubuntu 24.04
+    kind: server
+    address: 203.0.113.21
+    ssh: deploy@203.0.113.21
+
+  # Oracle Linux 서버다.
+  - id: db1
+    title: 데이터베이스 서버
+    subtitle: Oracle Linux 9
+    kind: server
+    address: 203.0.113.22
+    ssh: cloud-user@203.0.113.22
+
+  # NAS는 SSH 패치 대신 version_probe로 버전만 읽는다.
+  # schedule의 start와 end는 켜 두는 시간이고 grace_minutes는 앞뒤 부팅과 종료 여유 시간이다.
+  - id: nas
+    title: NAS
+    kind: server
+    address: 192.0.2.30
+    version_probe: {ssh: "admin@192.0.2.30", kind: synology_dsm}
+    schedule: {start: "08:00", end: "22:00", timezone: Asia/Seoul, grace_minutes: 10}
+
+# software: CISA KEV(실제 공격에 쓰인 취약점 목록)와 맞춰 볼 제품이다.
+# match의 낱말 가운데 하나가 KEV 항목의 제조사나 제품 이름에 대소문자 구분 없이 들어 있으면 "우리 시스템 해당"이다.
+# nodes는 그 제품이 도는 노드이며 표시용이다.
+# os_package: true는 배포판 패키지 업데이트로 고쳐지는 제품이라는 뜻이다.
+software:
+  - {name: "OpenSSH", match: ["openssh"], nodes: [web1, db1], os_package: true}
+  - {name: "Linux Kernel", match: ["linux"], nodes: [web1, db1], os_package: true}
+  - {name: "nginx", match: ["nginx"], nodes: [edge]}
+
+# domains: 재부팅 전후에 응답을 비교할 공개 도메인이다.
+#   upstream  프록시가 넘겨 주는 대상(주소:포트)이다. 프록시를 거치지 않으면 비운다.
+#   node      그 대상이 있는 노드 id다.
+#   auth      oauth2(로그인 프록시 뒤)와 app(앱 자체 로그인)과 public(공개 사이트) 중 하나다.
+domains:
+  - {name: app.example.com, upstream: "203.0.113.21:8080", node: web1, auth: oauth2}
+  - {name: blog.example.com, node: web1, auth: public}
+  - {name: files.example.net, upstream: "192.0.2.30:5001", node: nas, auth: app}

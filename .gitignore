@@ -1,0 +1,8 @@
+state/
+secrets/
+config/assets.yml
+config/patchd.json
+web/ui.json
+__pycache__/
+*.pyc
+.DS_Store

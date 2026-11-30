@@ -1,0 +1,1 @@
+{"local_node": "mgmt", "proxy_node": "edge", "timezone": "Asia/Seoul", "cli_image": null, "caution": {"name_prefixes": ["edge-proxy", "dashboard"], "image_contains": ["oauth2-proxy"]}, "telegram_env": null, "health_units": ["fail2ban"], "health_nft_table": null}
