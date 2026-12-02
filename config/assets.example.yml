@@ -13,6 +13,7 @@
 #   address   노드 주소다.
 #   schedule  꺼 두는 시간이 있는 노드에 쓴다. 이 시간 밖에는 점검과 도메인 확인을 하지 않는다.
 #   version_probe  SSH로 패치하지 않고 제품 버전만 읽는 노드다. kind는 synology_dsm만 지원한다.
+#                  SSH 포트가 22가 아니면 port를 더한다. 예: {ssh: "admin@192.0.2.30", kind: synology_dsm, port: 2200}
 nodes:
   # 리버스 프록시 노드다. config/patchd.json의 proxy_node가 이 id를 가리킨다.
   - id: edge

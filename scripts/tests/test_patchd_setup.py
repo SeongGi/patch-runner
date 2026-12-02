@@ -197,7 +197,8 @@ class InputValidationTest(TmpTest):
         self.assertEqual(ok["probe"], "synology_dsm")
         self.bad(ssh="admin@nas.local", version_probe="synology_dsm")
         self.bad(ssh="admin@198.51.100.10", version_probe="synology_dsm", key=self.key)
-        self.bad(ssh="admin@198.51.100.10", version_probe="synology_dsm", port="22")
+        self.assertEqual(opts(ssh="admin@198.51.100.10", version_probe="synology_dsm", port="2200")["port"], 2200)
+        self.bad(ssh="admin@198.51.100.10", version_probe="synology_dsm", port="0")
         self.bad(ssh="admin@198.51.100.10", version_probe="other")
         self.bad(ssh="admin@999.51.100.10", version_probe="synology_dsm")
 
@@ -898,6 +899,23 @@ class VersionProbeTest(TmpTest):
         self.assertEqual(self.run_probe(assets=same)[0]["existing"], "이미 있음(같음)")
         self.assertIn("다름: admin@198.51.100.11", self.run_probe(assets=diff)[0]["existing"])
         self.assertIn("version_probe 줄이 없음", self.run_probe(assets={"nodes": [{"id": "nas"}]})[0]["existing"])
+
+    def test_probe_with_port_uses_it_in_argv_and_snippet(self):
+        o = opts(id_="nas", ssh=self.ssh, version_probe="synology_dsm", port="2200")
+        runner = FakeRunner()
+        r = patchd.run_setup(o, runner, NOT_FOUND, lambda: {"nodes": []}, {}, self.nas)
+        self.assertTrue(r["ok"])
+        self.assertIn(["-p", "2200"], [c["argv"][i:i + 2] for c in runner.ssh_calls() for i in range(len(c["argv"]))])
+        self.assertTrue(r["snippets"]["assets"].endswith(
+            '    version_probe: {ssh: "admin@198.51.100.10", kind: synology_dsm, port: 2200}'))
+
+    def test_version_probe_argv_port(self):
+        self.assertEqual(patchd.version_probe_argv(self.ssh, "k", 2200)[-3:], ["-p", "2200", self.ssh])
+
+    def test_run_version_probe_rejects_bad_port(self):
+        for bad in (0, 70000, True, "22"):
+            with self.assertRaises(ValueError):
+                patchd.run_version_probe(self.ssh, port=bad)
 
     def test_version_probe_argv_default_key(self):
         self.assertEqual(patchd.version_probe_argv(self.ssh), ["ssh", "-i", patchd.NAS_KEY, "-o", "BatchMode=yes", "-o",

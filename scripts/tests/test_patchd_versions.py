@@ -78,12 +78,27 @@ class AssetsProbeTest(unittest.TestCase):
                      '    version_probe: admin@192.0.2.10'):
             self.assertNotIn("version_probe", self.parse(line), line)
 
+    def test_reads_optional_port(self):
+        n = self.parse('    version_probe: {ssh: "admin@192.0.2.10", kind: synology_dsm, port: 2200}')
+        self.assertEqual(n["version_probe"], dict(PROBE, port=2200))
+        for bad in ("0", "70000", "22a", "-1"):
+            n = self.parse('    version_probe: {ssh: "admin@192.0.2.10", kind: synology_dsm, port: %s}' % bad)
+            self.assertNotIn("version_probe", n, bad)
+
+    def test_read_version_passes_port_only_when_set(self):
+        seen = []
+        node = dict(NAS, version_probe=dict(PROBE, port=2200))
+        patchd.read_version(node, lambda target, port=None: (seen.append((target, port)), VERSION_OUT)[1])
+        patchd.read_version(NAS, lambda target: (seen.append((target, None)), VERSION_OUT)[1])
+        self.assertEqual(seen, [(PROBE["ssh"], 2200), (PROBE["ssh"], None)])
+
     @unittest.skipUnless(patchd.ASSETS.exists(), "운영 환경의 config/assets.yml이 있을 때만 돈다")
-    def test_real_assets_have_no_probe_yet(self):
-        a = patchd.load_assets()
-        byid = {n["id"]: n for n in a["nodes"]}
-        if "nas" in byid:
-            self.assertNotIn("version_probe", byid["nas"])
+    def test_real_assets_probe_is_well_formed(self):
+        for n in patchd.load_assets()["nodes"]:
+            probe = n.get("version_probe")
+            if probe:
+                self.assertRegex(probe["ssh"], patchd.PROBE_SSH_RE)
+                self.assertIn(probe["kind"], patchd.PROBE_KINDS)
 
 
 class ScheduleTest(unittest.TestCase):

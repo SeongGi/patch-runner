@@ -293,7 +293,11 @@ def parse_assets(text: str) -> dict:
                 pm = re.match(r"^\s+version_probe:\s*\{(.*)\}\s*$", line)
                 if pm:
                     probe = {"ssh": _pick(pm.group(1), "ssh"), "kind": _pick(pm.group(1), "kind")}
-                    if PROBE_SSH_RE.match(probe["ssh"]) and probe["kind"] in PROBE_KINDS:
+                    port_text = _pick(pm.group(1), "port")
+                    port_ok = not port_text or (re.fullmatch(r"[0-9]{1,5}", port_text) and 1 <= int(port_text) <= 65535)
+                    if PROBE_SSH_RE.match(probe["ssh"]) and probe["kind"] in PROBE_KINDS and port_ok:
+                        if port_text:
+                            probe["port"] = int(port_text)
                         current["version_probe"] = probe
             elif current is not None and re.match(r"^\s+powered:\s*false\s*$", line):
                 current["powered"] = False
@@ -747,16 +751,21 @@ def in_schedule(schedule, t: float) -> bool:
     return grace <= offset < length - grace
 
 
-def version_probe_argv(target: str, key: str = NAS_KEY) -> list:
+def version_probe_argv(target: str, key: str = NAS_KEY, port: int | None = None) -> list:
     """장비 버전 읽기용 ssh 인자를 만든다. 원격 명령 인자는 넣지 않는다(서버에 묶인 명령이 실행된다)."""
-    return ["ssh", "-i", key, "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=10", target]
+    argv = ["ssh", "-i", key, "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=10"]
+    if port is not None:
+        argv += ["-p", str(int(port))]
+    return argv + [target]
 
 
-def run_version_probe(target: str, timeout: int = 30) -> str:
+def run_version_probe(target: str, timeout: int = 30, port: int | None = None) -> str:
     """읽기 전용 키로 접속해 서버에 묶인 명령의 출력을 받는다. 원격 명령 인자는 넣지 않는다."""
     if not PROBE_SSH_RE.match(target):
         raise ValueError("접속 대상 형식이 올바르지 않습니다")
-    argv = version_probe_argv(target)
+    if port is not None and (isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535):
+        raise ValueError("포트 형식이 올바르지 않습니다")
+    argv = version_probe_argv(target, port=port)
     proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0:
         log_stderr("version", target, proc.stderr)
@@ -785,7 +794,9 @@ def read_version(node: dict, runner=None) -> dict:
     probe = node.get("version_probe") or {}
     if probe.get("kind") not in PROBE_KINDS or not PROBE_SSH_RE.match(probe.get("ssh") or ""):
         raise ValueError("version_probe 설정이 올바르지 않습니다")
-    version = parse_version_output((runner or run_version_probe)(probe["ssh"]))
+    run = runner or run_version_probe
+    port = probe.get("port")
+    version = parse_version_output(run(probe["ssh"], port=port) if port is not None else run(probe["ssh"]))
     return {"kind": probe["kind"], "product": PROBE_PRODUCTS[probe["kind"]], "version": version}
 
 
@@ -3191,8 +3202,8 @@ def validate_setup_input(id_: str, ssh: str, key: str | None = None, port=None, 
             raise SetupInputError("--version-probe는 %s 중 하나여야 합니다" % ", ".join(PROBE_KINDS))
         if not PROBE_SSH_RE.fullmatch(ssh) or not SETUP_IPV4_RE.fullmatch(host):
             raise SetupInputError("--version-probe를 쓰면 --ssh의 주소는 IPv4여야 합니다")
-        if key is not None or port is not None:
-            raise SetupInputError("--version-probe는 --key와 --port와 함께 쓸 수 없습니다(읽기 전용 키는 정해진 경로만 씁니다)")
+        if key is not None:
+            raise SetupInputError("--version-probe는 --key와 함께 쓸 수 없습니다(읽기 전용 키는 정해진 경로만 씁니다)")
     key_abs = None
     if key is not None:
         key_abs = os.path.abspath(key)
@@ -3461,7 +3472,8 @@ def assets_snippet(o: dict, pretty: str) -> str:
         lines.append('    subtitle: "%s"' % pretty)
     lines += ["    kind: %s" % o["kind"], "    address: %s" % o["host"]]
     if o["probe"]:
-        lines.append('    version_probe: {ssh: "%s", kind: %s}' % (o["ssh"], o["probe"]))
+        port = ", port: %d" % o["port"] if o.get("port") else ""
+        lines.append('    version_probe: {ssh: "%s", kind: %s%s}' % (o["ssh"], o["probe"], port))
     else:
         lines.append("    ssh: %s" % o["ssh"])
     return "\n".join(lines)
@@ -3701,7 +3713,7 @@ def _setup_probe(o: dict, runner, env: dict, nas_key: str, environ: dict) -> tup
     else:
         checks["key_file"] = _chk("pass", _clean_text(nas_key, 400))
     if usable:
-        argv = version_probe_argv(o["ssh"], nas_key)
+        argv = version_probe_argv(o["ssh"], nas_key, o.get("port"))
         argv[1:1] = ["-o", "LogLevel=ERROR"]
         rc, out, err = runner(argv, None, SETUP_PROBE_TIMEOUT, env)
         if rc != 0:
