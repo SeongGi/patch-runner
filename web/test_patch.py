@@ -839,6 +839,16 @@ class PageSourceTest(unittest.TestCase):
         for text in ("(공식 이미지)", "데이터베이스입니다. 업데이트하는 동안 그 앱이 잠깐 DB에 붙지 못합니다", "postgres: 'PostgreSQL'"):
             self.assertIn(text, source)
 
+    def test_page_dark_values_are_the_same_in_both_blocks(self):
+        source = patch.PAGE.read_text(encoding="utf-8")
+        auto = re.search(r"@media \(prefers-color-scheme: dark\) \{\s*:root:not\(\[data-theme='light'\]\) \{(.*?)\}", source, re.S)
+        picked = re.search(r"\n  :root\[data-theme='dark'\] \{(.*?)\}", source, re.S)
+        self.assertEqual(auto.group(1).split(), picked.group(1).split())
+        self.assertIn("color-scheme:", auto.group(1))
+        # 고른 테마는 CSS보다 먼저 붙여야 첫 그림이 번쩍이지 않는다.
+        self.assertLess(source.index('id="themeInit"'), source.index("<style>"))
+        self.assertEqual(source.count("'patch-theme'"), 2)
+
     def test_page_explains_caution_and_status_reasons(self):
         source = patch.PAGE.read_text(encoding="utf-8")
         # 장비 이름, 앱 이름, 주의 문구는 화면 파일에 두지 않고 st.ui에서 읽는다.
@@ -948,6 +958,7 @@ class N {
   append(...k) { for (const x of k) this.kids.push(typeof x === 'string' ? { text: x } : x); }
   replaceChildren(...k) { this.kids = []; this.append(...k); }
   setAttribute(k, v) { this.attrs[k] = v; }
+  removeAttribute(k) { delete this.attrs[k]; }
   addEventListener() {}
   get childNodes() { return this.kids; }
   get textContent() { return this.kids.map((k) => (k.text !== undefined ? k.text : k.textContent)).join(' '); }
@@ -957,9 +968,19 @@ const slots = {};
 const document = {
   querySelector: (sel) => (slots[sel] = slots[sel] || new N('slot')),
   createElement: (tag) => new N(tag), createElementNS: (ns, tag) => new N(tag),
-  addEventListener() {}, removeEventListener() {}, body: new N('body'),
+  addEventListener() {}, removeEventListener() {}, body: new N('body'), documentElement: new N('html'),
 };
-const ctx = vm.createContext({ document, window: {}, fetch: () => new Promise(() => {}), console, setTimeout, clearTimeout, Date, Math, JSON, Object, Array, Number, String, Set, Promise });
+const store = {};
+const localStorage = { getItem: (k) => { if (input[0].blockStore) throw new Error('blocked'); return k in store ? store[k] : null; }, setItem: (k, v) => { if (input[0].blockStore) throw new Error('blocked'); store[k] = v; }, removeItem: (k) => { delete store[k]; } };
+const net = { replies: [], sent: [] };
+const fetch = (url, opt) => {
+  if (url !== 'api/request') return new Promise(() => {});
+  net.sent.push(JSON.parse(opt.body));
+  const status = net.replies.shift();
+  if (status === 0) return Promise.reject(new Error('net'));
+  return Promise.resolve({ status, json: () => Promise.resolve({ error: 'E' + status }) });
+};
+const ctx = vm.createContext({ document, window: {}, fetch, localStorage, console, setTimeout, clearTimeout, Date, Math, JSON, Object, Array, Number, String, Set, Promise });
 const probe = `
 function walk(n, f) { if (n && n.tag) { f(n); n.kids.forEach((k) => walk(k, f)); } }
 function probe(state) {
@@ -979,14 +1000,40 @@ function probe(state) {
 }
 function ask2(action, target, ctx) { return describe(action, target, ctx); }
 function stale(j) { return isStale(j); }
+function bulk(state, id, busy) {
+  st = state; sending = busy === true;
+  const m = buildDevices().find((x) => x.id === id);
+  const targets = bulkTargets(m);
+  const b = bulkButton(m);
+  return { names: targets.map((c) => c.name), button: b ? { text: b.textContent, disabled: b.disabled === true, title: b.title ?? '' } : null, dialog: describeBulk(id, targets), targets };
+}
+function themeState() { return { attr: document.documentElement.attrs['data-theme'] ?? null, pressed: document.querySelector('#theme').childNodes.filter((b) => b.attrs['aria-pressed'] === 'true').map((b) => b.value) }; }
+function pickTheme(v) { if (v) setTheme(v); return { ...themeState(), reread: readTheme() }; }
+async function flow(state, id, bulkMode, agree) {
+  const m = bulk(state, id);
+  const during = [];
+  askConfirm = async () => agree;
+  load = async () => {};
+  render = () => { during.push(sending); };
+  if (bulkMode) await askBulk(id, m.targets); else await ask('image_update', id, { container: m.targets[0] });
+  return { during, after: sending, msg: document.querySelector('#msg').textContent };
+}
+function sendAll(state, id) { const b = bulk(state, id); return sendBulk(id, b.targets); }
 `;
-vm.runInContext(script + '\n' + probe + '\nglobalThis.probe = probe; globalThis.ask2 = ask2; globalThis.stale = stale; globalThis.setNow = (v) => { st = v; };\n', ctx);
-const out = input.map((c) => {
+vm.runInContext(script + '\n' + probe + '\nglobalThis.probe = probe; globalThis.ask2 = ask2; globalThis.stale = stale; globalThis.bulk = bulk; globalThis.pickTheme = pickTheme; globalThis.sendAll = sendAll; globalThis.flow = flow; globalThis.setNow = (v) => { st = v; };\n', ctx);
+(async () => {
+const out = [];
+for (const c of input) out.push(await (async () => {
+  if (c.kind === 'bulk') return ctx.bulk(c.state, c.id, c.busy);
+  if (c.kind === 'theme') return ctx.pickTheme(c.value);
+  if (c.kind === 'flow') { net.replies = [...c.replies]; net.sent = []; const r = await ctx.flow(c.state, c.id, c.bulk, c.agree); return { ...r, sent: net.sent.length }; }
+  if (c.kind === 'send') { net.replies = [...c.replies]; net.sent = []; const r = await ctx.sendAll(c.state, c.id); return { ...r, sent: net.sent }; }
   if (c.kind === 'describe') { ctx.setNow(c.state); return ctx.ask2(c.action, c.target, c.ctx); }
   if (c.kind === 'stale') { ctx.setNow(c.state); return ctx.stale(c.job); }
   return ctx.probe(c.state);
-});
-process.stdout.write(JSON.stringify(out));
+})());
+process.stdout.write(JSON.stringify(out), () => process.exit(0));
+})();
 """
 
 
@@ -1167,6 +1214,106 @@ class PageBehaviorTest(unittest.TestCase):
         got = self.run_cases([{"kind": "describe", "state": page_state(images=images), "action": "image_update", "target": "mgmt", "ctx": {"container": c}}])[0]
         self.assertIn("이미지 갱신", got["title"])
         self.assertNotIn("앱 업데이트", got["title"])
+
+    # ---- 이미지 모두 갱신
+
+    def bulk_state(self, *containers, **over):
+        return page_state(images={"nodes": {"mgmt": image_node(*containers)}}, **over)
+
+    def bulk(self, state, **extra):
+        return self.run_cases([dict({"kind": "bulk", "state": state, "id": "mgmt"}, **extra)])[0]
+
+    def mixed(self):
+        return [dict(ctr("a-gate", "python:3.12-alpine"), caution=True), ctr("z-db", "postgres:17-alpine"), ctr("b-web", "nginx:1"),
+                ctr("ok", "nginx:1", "up_to_date"), ctr("own", "own:latest", "local_build"), ctr("odd", "x:1", "unknown")]
+
+    def test_bulk_targets_only_updates_and_puts_caution_last(self):
+        got = self.bulk(self.bulk_state(*self.mixed()))
+        self.assertEqual(got["names"], ["b-web", "z-db", "a-gate"])
+        self.assertEqual(got["button"], {"text": "이미지 모두 갱신(3개)", "disabled": False, "title": ""})
+
+    def test_bulk_button_needs_two_updates(self):
+        self.assertIsNone(self.bulk(self.bulk_state(ctr("a", "nginx:1"), ctr("b", "nginx:1", "up_to_date")))["button"])
+
+    def test_bulk_skips_active_requests_and_same_service(self):
+        job = {"action": "image_update", "target": "mgmt", "project": "p", "service": "b-web", "status": "running"}
+        req = {"action": "image_update", "target": "mgmt", "project": "p", "service": "z-db"}
+        twin = dict(ctr("a-gate-2", "python:3.12-alpine"), service="a-gate", caution=True)
+        got = self.bulk(self.bulk_state(*self.mixed(), twin, jobs={"jobs": [job]}, requests=[req]))
+        self.assertEqual(got["names"], ["a-gate"])
+        # 다른 장비의 같은 이름 작업은 이 장비를 막지 않는다.
+        got = self.bulk(self.bulk_state(*self.mixed(), jobs={"jobs": [dict(job, target="web1")]}))
+        self.assertIn("b-web", got["names"])
+
+    def test_bulk_button_is_off_when_all_active_or_sending(self):
+        jobs = [{"action": "image_update", "target": "mgmt", "project": "p", "service": s, "status": "queued"} for s in ("a", "b")]
+        state = self.bulk_state(ctr("a", "nginx:1"), ctr("b", "nginx:1"), jobs={"jobs": jobs})
+        self.assertEqual(self.bulk(state)["button"], {"text": "이미지 모두 갱신(0개)", "disabled": True, "title": "모두 이미 대기 중이거나 실행 중입니다"})
+        self.assertTrue(self.bulk(self.bulk_state(ctr("a", "nginx:1"), ctr("b", "nginx:1")), busy=True)["button"]["disabled"])
+
+    def test_bulk_dialog_lists_order_and_warnings(self):
+        lines = self.bulk(self.bulk_state(*self.mixed(), ctr("free-db", "redis:latest")))["dialog"]["lines"]
+        items = [x["text"] for x in lines if x.get("kind") == "item"]
+        self.assertEqual(items, ["1. b-web (nginx:1)", "2. free-db (redis:latest)", "3. z-db (postgres:17-alpine)", "4. a-gate (python:3.12-alpine)"])
+        text = " ".join(x["text"] for x in lines)
+        self.assertIn("큰 버전이 바뀔 수 있는 데이터베이스가 있습니다: free-db", text)
+        self.assertIn("데이터는 볼륨에 남습니다", text)
+        self.assertIn("화면 접속이 끊길 수 있지만", text)
+        quiet = " ".join(x["text"] for x in self.bulk(self.bulk_state(ctr("a", "nginx:1"), ctr("b", "nginx:1")))["dialog"]["lines"])
+        self.assertNotIn("데이터베이스", quiet)
+        self.assertNotIn("화면 접속", quiet)
+
+    def send(self, *replies):
+        return self.run_cases([{"kind": "send", "state": self.bulk_state(*self.mixed()), "id": "mgmt", "replies": list(replies)}])[0]
+
+    def test_bulk_send_keeps_order_and_body_shape(self):
+        got = self.send(201, 201, 201)
+        self.assertEqual(got["sent"], [{"action": "image_update", "target": "mgmt", "project": "p", "service": s} for s in ("b-web", "z-db", "a-gate")])
+        self.assertEqual(got["kind"], "ok")
+        self.assertIn("3개 요청을 접수했습니다", got["text"])
+
+    def test_bulk_send_continues_after_duplicate_or_single_refusal(self):
+        got = self.send(409, 400, 201)
+        self.assertEqual(len(got["sent"]), 3)
+        self.assertEqual(got["kind"], "err")
+        for text in ("1개 요청을 접수했습니다", "1개는 이미 대기 중", "z-db: E400"):
+            self.assertIn(text, got["text"])
+        self.assertEqual(self.send(409, 409, 409)["kind"], "ok")
+
+    def test_bulk_send_stops_when_the_rest_would_fail_too(self):
+        for status in (0, 403, 500):
+            with self.subTest(status=status):
+                got = self.send(201, status, 201)
+                self.assertEqual(len(got["sent"]), 2)
+                self.assertEqual(got["kind"], "err")
+                self.assertIn("나머지 1개는 보내지 않았습니다", got["text"])
+                self.assertIn("1개 요청을 접수했습니다", got["text"])
+
+    def test_buttons_come_back_after_sending(self):
+        for bulk in (True, False):
+            for replies in ([201, 201, 201], [0], [500]):
+                with self.subTest(bulk=bulk, replies=replies):
+                    case = {"kind": "flow", "state": self.bulk_state(*self.mixed()), "id": "mgmt", "bulk": bulk, "agree": True, "replies": replies}
+                    got = self.run_cases([case])[0]
+                    self.assertEqual(got["during"], [True])
+                    self.assertFalse(got["after"])
+                    self.assertIn("접수했습니다" if replies[0] == 201 else ("연결하지 못했습니다" if replies[0] == 0 else "E500"), got["msg"])
+
+    def test_cancelled_dialog_sends_nothing(self):
+        for bulk in (True, False):
+            got = self.run_cases([{"kind": "flow", "state": self.bulk_state(*self.mixed()), "id": "mgmt", "bulk": bulk, "agree": False, "replies": []}])[0]
+            self.assertEqual((got["sent"], got["during"], got["after"]), (0, [], False))
+
+    # ---- 화면 테마
+
+    def test_theme_choice_is_applied_and_remembered(self):
+        got = self.run_cases([{"kind": "theme"}, {"kind": "theme", "value": "dark"}, {"kind": "theme", "value": "light"}, {"kind": "theme", "value": "auto"}])
+        self.assertEqual([(g["attr"], g["pressed"], g["reread"]) for g in got],
+                         [(None, ["auto"], "auto"), ("dark", ["dark"], "dark"), ("light", ["light"], "light"), (None, ["auto"], "auto")])
+
+    def test_theme_applies_even_when_storage_is_blocked(self):
+        got = self.run_cases([{"kind": "theme", "value": "dark", "blockStore": True}])[0]
+        self.assertEqual((got["attr"], got["pressed"]), ("dark", ["dark"]))
 
     def test_confirm_window_uses_unknown_count_text(self):
         node = os_node(None, None)
