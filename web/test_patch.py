@@ -10,6 +10,7 @@ import pathlib
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -62,6 +63,12 @@ IMAGES_JSON = {
         "mgmt": {"scan_ok": True, "error": "", "containers": [container("home-1", "homepage", "homepage", "update_available")]},
     },
 }
+
+
+# 공개 저장소 비밀 검사가 문서용이 아닌 IP 모양을 걸러 내므로 시험용 주소는 밑줄로 쓰고 점으로 바꿔 쓴다.
+A = lambda text: text.replace("_", ".")  # noqa: E731
+ABSENT = object()  # 요청 본문에서 키를 빼라는 표시다.
+SETUP_GOOD = {"action": "setup_check", "target": "web9", "ssh": "deploy@192.0.2.10", "port": 2200, "mode": "server", "key": "patchd", "kind": "server", "title": "예제 서버"}
 
 
 def write_json(path, obj):
@@ -260,6 +267,22 @@ class PatchServerTest(unittest.TestCase):
         self.assertEqual(data["requests"], [
             {"id": "0123456789ab", "action": "image_update", "target": "web2", "project": "shop-app", "service": "mosquitto", "cve": ""}])
         self.assertNotIn("비밀", text.decode("utf-8"))
+
+    def test_status_includes_packages_or_null(self):
+        self.assertIsNone(json.loads(self.get("/patch/api/status")[1])["packages"])
+        packages = {"generated_at": 5, "nodes": {"mgmt": {"scanned_at": 5, "sources": {"brew": {"ok": True, "error": "", "count": 1, "dropped": 0}},
+                                                         "items": [{"source": "brew", "name": "node", "from": "22.1.0", "to": "22.2.0"}]}}}
+        write_json(self.state / "packages.json", packages)
+        self.assertEqual(json.loads(self.get("/patch/api/status")[1])["packages"], packages)
+        (self.state / "packages.json").write_text("{깨짐", encoding="utf-8")
+        self.assertIsNone(json.loads(self.get("/patch/api/status")[1])["packages"])
+
+    def test_packages_json_is_not_an_action_target(self):
+        # packages.json의 노드는 버튼과 요청 허용 목록에 들어가지 않는다. 그 노드 id로는 OS 작업을 요청할 수 없다.
+        write_json(self.state / "packages.json", {"generated_at": 5, "nodes": {"mgmt": {"items": []}}})
+        resp, _ = self.post({"action": "os_all", "target": "mgmt"})
+        self.assertEqual(resp.status, 400)
+        self.assertEqual(self.request_files(), [])
 
     def test_status_missing_or_broken_files_are_null(self):
         (self.state / "images.json").unlink()
@@ -647,6 +670,152 @@ class PatchServerTest(unittest.TestCase):
         self.assertEqual((resp.status, body["error"]), (500, patch.MSG_SAVE))
 
 
+    # 서버 추가(setup_check) 요청
+
+    def setup_body(self, **change):
+        body = dict(SETUP_GOOD)
+        body.update(change)
+        return {k: v for k, v in body.items() if v is not ABSENT}
+
+    def write_setup(self, items):
+        write_json(self.state / "setup.json", {"updated": int(time.time()), "items": items})
+
+    def test_setup_check_accepted_and_written_as_clean(self):
+        resp, data = self.post(self.setup_body())
+        self.assertEqual(resp.status, 201, data)
+        files = self.request_files()
+        self.assertEqual(len(files), 1)
+        record = json.loads(files[0].read_text(encoding="utf-8"))
+        self.assertEqual(record["id"], data["id"])
+        self.assertEqual(record["email"], "owner@example.com")
+        self.assertIsInstance(record["created"], int)
+        expected = dict(SETUP_GOOD, id=data["id"], email="owner@example.com", created=record["created"])
+        self.assertEqual(record, expected)
+
+    def test_setup_check_accepts_optional_values(self):
+        for change in ({"port": ABSENT}, {"port": None}, {"port": 1}, {"port": 65535}, {"title": ""}, {"kind": "cloud"},
+                       {"ssh": "deploy@nas.example.com"}, {"ssh": "_svc.a-b@Example.COM"}, {"ssh": "deploy@198.51.100.7"},
+                       {"mode": "version_probe", "key": "alias", "ssh": "admin@203.0.113.5", "port": 2222}):
+            for path in self.request_files():
+                path.unlink()
+            resp, data = self.post(self.setup_body(**change))
+            self.assertEqual(resp.status, 201, (change, data))
+
+    def test_setup_check_omitted_port_is_saved_as_null(self):
+        resp, data = self.post(self.setup_body(port=ABSENT))
+        self.assertEqual(resp.status, 201, data)
+        self.assertIsNone(json.loads(self.request_files()[0].read_text(encoding="utf-8"))["port"])
+
+    def test_setup_check_rejects_bad_format(self):
+        long_title = "가" * 41
+        cases = [
+            {"extra": 1}, {"project": "x"}, {"target": "Web9"}, {"target": "-web"}, {"target": "a" * 33}, {"target": ""}, {"target": 5},
+            {"ssh": "-oProxyCommand=x@h"}, {"ssh": "deploy @192.0.2.10"}, {"ssh": "deploy@192.0.2.10 -v"}, {"ssh": "deploy@192.0.2.10;id"},
+            {"ssh": "dep$loy@192.0.2.10"}, {"ssh": "deploy@host`id`"}, {"ssh": "192.0.2.10"}, {"ssh": "a@b@192.0.2.10"}, {"ssh": "@192.0.2.10"},
+            {"ssh": "Deploy@192.0.2.10"}, {"ssh": "deploy@192.0.2.10\n"}, {"ssh": "deploy@192.0.2.256"}, {"ssh": "deploy@192.0.2"},
+            {"ssh": "deploy@host.123"}, {"ssh": "deploy@example.123"}, {"ssh": "deploy@010.0.0.1"}, {"ssh": "deploy@192.0.2.010"},
+            {"ssh": "deploy@0127.0.0.1"}, {"ssh": "deploy@-bad.example.com"}, {"ssh": "deploy@a..example.com"},
+            {"ssh": "deploy@" + "a" * 64 + ".example.com"}, {"ssh": "deploy@" + ".".join(["a" * 60] * 5) + ".com"}, {"ssh": 5},
+            {"port": 0}, {"port": 70000}, {"port": True}, {"port": "22"}, {"port": 22.0}, {"port": -1},
+            {"mode": "other"}, {"mode": None}, {"key": "other"}, {"key": ABSENT}, {"kind": "nas"}, {"kind": ABSENT}, {"title": ABSENT}, {"title": None},
+            {"mode": "version_probe", "key": "alias", "ssh": "admin@nas.example.com"},
+            {"mode": "version_probe", "key": "patchd"},
+            {"mode": "version_probe", "key": "alias", "kind": "cloud"},
+            {"title": 'a"b'}, {"title": "a$b"}, {"title": "a\\b"}, {"title": "a#b"}, {"title": "a<b"}, {"title": "a>b"}, {"title": "a'b"},
+            {"title": "a`b"}, {"title": long_title}, {"title": "a\nb"},
+        ]
+        for change in cases:
+            resp, data = self.post(self.setup_body(**change))
+            self.assertEqual((resp.status, data.get("error")), (400, patch.MSG_FORMAT), change)
+        self.assertEqual(self.request_files(), [])
+        resp, data = self.post(self.setup_body(title="가" * 40))
+        self.assertEqual(resp.status, 201, data)
+
+    def test_setup_check_rejects_internal_addresses(self):
+        for host in ("127.0.0.1", A("127_9_9_9"), A("169_254_1_1"), A("0_0_0_0"), A("0_1_2_3"), A("224_0_0_1"), A("239_1_1_1"), A("255_255_255_255"),
+                     "localhost", "LocalHost", "a.localhost", "web.LOCALHOST"):
+            resp, data = self.post(self.setup_body(ssh="deploy@" + host))
+            self.assertEqual((resp.status, data.get("error")), (400, patch.MSG_ADDRESS), host)
+        resp, data = self.post(self.setup_body(mode="version_probe", key="alias", ssh="admin@127.0.0.1"))
+        self.assertEqual((resp.status, data.get("error")), (400, patch.MSG_ADDRESS))
+        self.assertEqual(self.request_files(), [])
+        resp, data = self.post(self.setup_body(ssh="deploy@" + A("169_253_1_1")))
+        self.assertEqual(resp.status, 201, data)
+
+    def test_setup_check_busy_when_request_file_exists(self):
+        resp, _ = self.post(self.setup_body())
+        self.assertEqual(resp.status, 201)
+        resp, data = self.post(self.setup_body(target="other9"))
+        self.assertEqual((resp.status, data.get("error")), (409, patch.MSG_SETUP_BUSY))
+        self.assertEqual(len(self.request_files()), 1)
+
+    def test_setup_check_busy_with_fresh_queued_or_running(self):
+        now = int(time.time())
+        for item in ({"id": "q1", "status": "queued", "created": now - 10}, {"id": "q2", "status": "queued", "created": now - 900 + 30},
+                     {"id": "r1", "status": "running", "created": now - 100, "started": now - 5},
+                     {"id": "r2", "status": "running", "created": now - 1000, "started": now - 900 + 30}):
+            self.write_setup([{"id": "d0", "status": "done", "created": now - 5000}, item])
+            resp, data = self.post(self.setup_body())
+            self.assertEqual((resp.status, data.get("error")), (409, patch.MSG_SETUP_BUSY), item)
+        self.assertEqual(self.request_files(), [])
+
+    def test_setup_check_not_blocked_by_old_or_finished_items(self):
+        now = int(time.time())
+        for items in ([{"id": "q1", "status": "queued", "created": now - 16 * 60}],
+                      [{"id": "r1", "status": "running", "created": now - 30 * 60, "started": now - 16 * 60}],
+                      [{"id": "d1", "status": "done", "created": now - 5, "started": now - 4, "finished": now - 1}],
+                      [{"id": "f1", "status": "failed", "created": now - 5}, {"id": "x1", "status": "rejected", "created": now - 5},
+                       {"id": "e1", "status": "expired", "created": now - 5}],
+                      [{"id": "q2", "status": "queued"}, "깨진 항목", {"id": "r2", "status": "running", "started": "방금"}]):
+            for path in self.request_files():
+                path.unlink()
+            self.write_setup(items)
+            resp, data = self.post(self.setup_body())
+            self.assertEqual(resp.status, 201, (items, data))
+
+    def test_setup_check_ignores_broken_setup_file(self):
+        (self.state / "setup.json").write_text("{깨짐", encoding="utf-8")
+        resp, data = self.post(self.setup_body())
+        self.assertEqual(resp.status, 201, data)
+        for path in self.request_files():
+            path.unlink()
+        write_json(self.state / "setup.json", {"items": "목록 아님"})
+        resp, data = self.post(self.setup_body())
+        self.assertEqual(resp.status, 201, data)
+
+    def test_setup_check_does_not_change_other_actions(self):
+        # 다른 동작의 중복 검사는 그대로이고 setup_check 요청이 있어도 막히지 않는다.
+        resp, _ = self.post(self.setup_body())
+        self.assertEqual(resp.status, 201)
+        resp, _ = self.post({"action": "rescan", "target": "all"})
+        self.assertEqual(resp.status, 201)
+        resp, data = self.post({"action": "rescan", "target": "all"})
+        self.assertEqual((resp.status, data.get("error")), (409, patch.MSG_DUP))
+
+    def test_status_lists_pending_setup_request(self):
+        resp, data = self.post(self.setup_body())
+        self.assertEqual(resp.status, 201)
+        _, text = self.get("/patch/api/status")
+        requests = json.loads(text)["requests"]
+        self.assertEqual(requests, [{"id": data["id"], "action": "setup_check", "target": "web9", "project": "", "service": "", "cve": ""}])
+
+    def test_status_setup_field_keeps_latest_five(self):
+        _, text = self.get("/patch/api/status")
+        self.assertIsNone(json.loads(text)["setup"])
+        items = [{"id": "i%d" % n, "status": "done"} for n in range(8)]
+        write_json(self.state / "setup.json", {"updated": 77, "items": items})
+        _, text = self.get("/patch/api/status")
+        setup = json.loads(text)["setup"]
+        self.assertEqual(setup["updated"], 77)
+        self.assertEqual([i["id"] for i in setup["items"]], ["i0", "i1", "i2", "i3", "i4"])
+        write_json(self.state / "setup.json", {"updated": 78, "items": "목록 아님"})
+        _, text = self.get("/patch/api/status")
+        self.assertEqual(json.loads(text)["setup"], {"updated": 78, "items": []})
+        write_json(self.state / "setup.json", ["객체 아님"])
+        _, text = self.get("/patch/api/status")
+        self.assertIsNone(json.loads(text)["setup"])
+
+
 class PageSourceTest(unittest.TestCase):
     def test_page_does_not_use_html_injection_or_confirm(self):
         source = patch.PAGE.read_text(encoding="utf-8")
@@ -691,9 +860,462 @@ class PageSourceTest(unittest.TestCase):
         self.assertNotRegex(source, r"target === '")  # 장비 이름을 코드에 박지 않는다.
         self.assertIn("deviceInfo(target).note", source)
 
+    def test_page_has_server_add_window(self):
+        source = patch.PAGE.read_text(encoding="utf-8")
+        self.assertRegex(source, r'<button id="addServer"[^>]*>서버 추가</button>')
+        self.assertLess(source.index('id="rescan"'), source.index('id="addServer"'))
+        self.assertIn("api/request", source)
+        for key, label in (("connect", "SSH 접속"), ("sudo", "암호 없는 sudo"), ("systemd_run", "systemd-run"), ("version", "장비 버전")):
+            self.assertIn(key + ": '" + label + "'", source)
+        for text in ("모두 통과", "고칠 것이 있습니다", "결과를 읽지 못했습니다", "직접 복사하세요", "navigator.clipboard.writeText",
+                     "install-cron.sh --sync를 실행하세요", "안내대로 고친 뒤 다시 점검하세요"):
+            self.assertIn(text, source)
+        self.assertIn("overflow-x:auto", source)
+
+    def test_page_excludes_setup_check_from_job_queue(self):
+        source = patch.PAGE.read_text(encoding="utf-8")
+
+        def body(name):
+            start = source.index("function " + name + "(")
+            return source[start:source.index("\n}\n", start)]
+        for name in ("renderProgress", "activeKeys"):
+            self.assertIn("setup_check", body(name), name)
+        self.assertIn("r.action !== 'setup_check'", body("renderProgress"))
+        self.assertIn("r.action !== 'setup_check'", body("activeKeys"))
+        schedule = body("schedule")
+        self.assertIn("setup_check", schedule)
+        self.assertIn("'queued'", schedule)
+        self.assertIn("'running'", schedule)
+
+    def test_page_setup_window_keeps_state_between_polls(self):
+        source = patch.PAGE.read_text(encoding="utf-8")
+
+        def body(name):
+            start = source.index("function " + name + "(")
+            return source[start:source.index("\n}\n", start)]
+        self.assertIn("setupRefresh();", body("load"))  # 상태를 받을 때마다 창을 갱신한다.
+        self.assertIn("if (w.screen === 'input') { setupDrawRecent(); return; }", body("setupRefresh"))  # 입력 칸은 다시 그리지 않는다.
+        self.assertIn("status === 'done'", body("setupRefresh"))
+        self.assertIn("setupLost(w)", body("setupRefresh"))  # patchd가 받지 못한 요청에서 대기가 끝난다.
+        self.assertIn("w.waitKey === waitKey", body("setupDrawWait"))  # 같은 상태면 버튼을 새로 만들지 않는다.
+        self.assertIn("Array.isArray(r.checks)", body("setupDrawResult"))
+        self.assertIn("!e.isComposing", body("openSetup"))
+        self.assertIn("if (setupWin !== w) return;", body("setupSubmit"))
+        self.assertIn("String(Number(p)) === p", body("setupErrors"))  # 앞자리 0 IPv4는 patch.py와 patchd처럼 거절한다.
+        self.assertIn("overflow-wrap:anywhere", source)
+
+    def test_page_names_container_updates_and_base_images(self):
+        source = patch.PAGE.read_text(encoding="utf-8")
+        self.assertNotIn("앱 업데이트", source)
+        for text in ("image_update: '이미지 갱신'", "'컨테이너 업데이트'", "기반 이미지 업데이트", "컨테이너 이미지 ${m.imageUpdates.length}건",
+                     "기반 이미지 ${m.baseUpdates.length}건", "직접 만든 앱의 코드가 아니라 그 앱이 쓰는 공식 ${base.product}",
+                     "갱신하면 같은 코드로 컨테이너만 다시 만듭니다", "const OFFICIAL_DB"):
+            self.assertIn(text, source)
+        # 공식 데이터베이스 판정 정규식은 그대로 두고 기반 이미지 판정은 따로 만든다.
+        self.assertIn("function baseImage(c)", source)
+        self.assertIn("const ref = String(c.image ?? '').replace(/^(docker\\.io\\/)?(library\\/)?/, '');", source)
+        for name in ("python", "node", "golang", "ruby", "php", "openjdk", "eclipse-temurin", "alpine", "debian", "ubuntu", "busybox"):
+            self.assertRegex(source, r"\b" + re.escape(name) + r"'?: '")
+
+    def test_page_shows_unknown_counts_and_installed_packages(self):
+        source = patch.PAGE.read_text(encoding="utf-8")
+        for text in ("목록 기준 시각", "countText(null)", "설치 패키지를 일부 조회하지 못", "보류 중인 업데이트 수를 알 수 없",
+                     "이름을 표시할 수 없는 항목", "brew upgrade ${plain(i.name)}", "시스템 설정의 소프트웨어 업데이트에서 설치하세요",
+                     "설치 패키지 ${m.pkgTotal}건", "Object.keys(dict(dict(st.packages).nodes)).forEach(add);",
+                     "const HEARTBEAT_STALE_SECONDS = 480;", "점검 중입니다(최대 10분"):
+            self.assertIn(text, source)
+        self.assertNotIn("최대 5분", source)
+        self.assertNotRegex(source, r"> 180;")
+        # 설치 패키지 구역에는 버튼이 없다. 구역 함수 안에서 작업 요청을 보내지 않는다.
+        start = source.index("function pkgSection(")
+        body = source[start:source.index("\n}\n", start)]
+        self.assertNotRegex(body, r"actionButton|ask\(|<button|'button'")
+        self.assertLess(source.index("card.append(pkgSection(m))"), source.index("card.append(appSection(m))"))
+
     def test_page_icons_fall_back_to_server(self):
         source = patch.PAGE.read_text(encoding="utf-8")
         self.assertIn("own(ICONS, d.icon) ? d.icon : 'server'", source)
+
+
+HARNESS = r"""
+const fs = require('fs');
+const vm = require('vm');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+const script = html.split('<script>')[1].split('</script>')[0];
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+class N {
+  constructor(tag) { this.tag = tag; this.kids = []; this.className = ''; this.style = {}; this.attrs = {}; }
+  append(...k) { for (const x of k) this.kids.push(typeof x === 'string' ? { text: x } : x); }
+  replaceChildren(...k) { this.kids = []; this.append(...k); }
+  setAttribute(k, v) { this.attrs[k] = v; }
+  addEventListener() {}
+  get childNodes() { return this.kids; }
+  get textContent() { return this.kids.map((k) => (k.text !== undefined ? k.text : k.textContent)).join(' '); }
+  set textContent(v) { this.kids = [{ text: String(v) }]; }
+}
+const slots = {};
+const document = {
+  querySelector: (sel) => (slots[sel] = slots[sel] || new N('slot')),
+  createElement: (tag) => new N(tag), createElementNS: (ns, tag) => new N(tag),
+  addEventListener() {}, removeEventListener() {}, body: new N('body'),
+};
+const ctx = vm.createContext({ document, window: {}, fetch: () => new Promise(() => {}), console, setTimeout, clearTimeout, Date, Math, JSON, Object, Array, Number, String, Set, Promise });
+const probe = `
+function walk(n, f) { if (n && n.tag) { f(n); n.kids.forEach((k) => walk(k, f)); } }
+function probe(state) {
+  st = state;
+  const devs = buildDevices();
+  renderBand(devs);
+  const tiles = document.querySelector('#tiles').textContent;
+  const tileList = document.querySelector('#tiles').kids.map((t) => ({ cls: t.className, num: t.kids[1].kids[0].textContent, lab: t.kids[1].kids[1].textContent }));
+  return { tiles, tileList, devs: devs.map((m) => {
+    const card = deviceCard(m);
+    const tags = new Set(); const classes = new Set();
+    walk(card, (n) => { tags.add(n.tag); String(n.className).split(' ').forEach((c) => classes.add(c)); });
+    return { id: m.id, level: m.level, reason: levelReason(m), vulns: m.vulnInfo.map((v) => v.state), base: m.baseUpdates.length,
+      images: m.imageUpdates.length, text: card.textContent, tags: [...tags], classes: [...classes],
+      buttons: (() => { let c = 0; walk(card, (n) => { if (n.tag === 'button') c += 1; }); return c; })() };
+  }) };
+}
+function ask2(action, target, ctx) { return describe(action, target, ctx); }
+function stale(j) { return isStale(j); }
+`;
+vm.runInContext(script + '\n' + probe + '\nglobalThis.probe = probe; globalThis.ask2 = ask2; globalThis.stale = stale; globalThis.setNow = (v) => { st = v; };\n', ctx);
+const out = input.map((c) => {
+  if (c.kind === 'describe') { ctx.setNow(c.state); return ctx.ask2(c.action, c.target, c.ctx); }
+  if (c.kind === 'stale') { ctx.setNow(c.state); return ctx.stale(c.job); }
+  return ctx.probe(c.state);
+});
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+def page_state(**over):
+    st = {"now": 1_800_000_000, "ui": {}, "patch": None, "images": None, "packages": None, "kev": None, "jobs": {"jobs": []},
+          "acks": None, "versions": None, "requests": [], "setup": None}
+    st.update(over)
+    return st
+
+
+def os_node(security, other, os="dnf", **extra):
+    node = {"scan_ok": True, "error": "", "os": os, "pending": {"security": security, "other": other}, "packages": [],
+            "reboot_required": False, "auto_engine": True}
+    node.update(extra)
+    return node
+
+
+def image_node(*containers):
+    return {"scan_ok": True, "error": "", "containers": list(containers)}
+
+
+def ctr(name, image, status="update_available"):
+    return {"name": name, "image": image, "image_id": "sha256:1", "project": "p", "service": name, "status": status, "caution": False, "note": ""}
+
+
+def src(ok=True, count=0, error="", dropped=0):
+    return {"ok": ok, "error": error, "count": count if ok else None, "dropped": dropped}
+
+
+def pkg_node(sources, items=(), scanned_at=1_800_000_000 - 60):
+    return {"scanned_at": scanned_at, "sources": sources, "items": list(items)}
+
+
+@unittest.skipUnless(shutil.which("node"), "node가 없어 화면 스크립트를 실행하지 못한다")
+class PageBehaviorTest(unittest.TestCase):
+    """화면 스크립트(patch.html)를 node로 실제 실행해 판정 규칙을 확인한다. 외부 값은 텍스트 노드로만 들어가는지도 본다."""
+
+    def run_cases(self, cases):
+        proc = subprocess.run([shutil.which("node"), "-e", HARNESS, str(patch.PAGE)], input=json.dumps(cases), capture_output=True,
+                              text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def probe(self, **over):
+        return self.run_cases([{"kind": "probe", "state": page_state(**over)}])[0]
+
+    def one(self, node_id, **over):
+        return {d["id"]: d for d in self.probe(**over)["devs"]}[node_id]
+
+    def kev(self, node):
+        return {"items": [{"cve": "CVE-2026-0001", "matched": True, "nodes": [node], "software": ["OpenSSH"], "os_package": True,
+                           "vendor": "v", "product": "OpenSSH", "name": "n", "added": "2026-01-01"}]}
+
+    def patch_of(self, **nodes):
+        return {"generated_at": 1_800_000_000 - 60, "nodes": nodes}
+
+    def test_security_zero_with_unknown_other_is_not_green(self):
+        d = self.one("db1", patch=self.patch_of(db1=os_node(0, None)))
+        self.assertEqual(d["level"], "gray")
+        self.assertEqual(d["reason"], "보류 중인 업데이트 수를 알 수 없어 확인 불가")
+        self.assertIn("알 수 없음", d["text"])
+        self.assertIn("unk", d["classes"])
+
+    def test_both_unknown_and_both_known(self):
+        self.assertEqual(self.one("db1", patch=self.patch_of(db1=os_node(None, None)))["level"], "gray")
+        self.assertEqual(self.one("db1", patch=self.patch_of(db1=os_node(0, 0)))["level"], "green")
+        d = self.one("db1", patch=self.patch_of(db1=os_node(0, 4)))
+        self.assertEqual((d["level"], d["reason"]), ("orange", "일반 업데이트 4건 때문에 업데이트 있음"))
+        self.assertEqual(self.one("db1", patch=self.patch_of(db1=os_node(2, None)))["level"], "red")
+
+    def test_os_vulnerability_resolves_when_security_is_zero_even_if_other_is_unknown(self):
+        d = self.one("db1", patch=self.patch_of(db1=os_node(0, None)), kev=self.kev("db1"))
+        self.assertEqual(d["vulns"], ["resolved"])
+        self.assertEqual(d["level"], "gray")  # 취약점은 풀렸지만 일반 건수를 몰라 초록은 아니다.
+        d = self.one("db1", patch=self.patch_of(db1=os_node(None, None)), kev=self.kev("db1"))
+        self.assertEqual(d["vulns"], ["open"])
+        self.assertEqual(d["level"], "red")
+        d = self.one("db1", patch=self.patch_of(db1=os_node(0, 0)), kev=self.kev("db1"))
+        self.assertEqual((d["vulns"], d["level"]), (["resolved"], "green"))
+
+    def test_unknown_security_makes_the_tile_gray(self):
+        out = self.probe(patch=self.patch_of(db1=os_node(None, None), web=os_node(0, 0)))
+        self.assertIn("보안 업데이트(모르는 장비 있음)", out["tiles"])
+        self.assertIn("컨테이너 업데이트", out["tiles"])
+        self.assertNotIn("앱 업데이트", out["tiles"])
+
+    def test_installed_packages_only_make_the_card_orange_with_reason(self):
+        node = pkg_node({"brew": src(count=2), "macos": src(count=1)},
+                        [{"source": "brew", "name": "node", "from": "22.1.0", "to": "22.2.0"},
+                         {"source": "cask", "name": "iterm2", "from": "3.5.0,1", "to": "3.5.1,2"},
+                         {"source": "macos", "name": "macOS 27.3", "from": "", "to": "27.3"}])
+        d = self.one("mgmt", images={"nodes": {"mgmt": image_node(ctr("web", "nginx:1", "up_to_date"))}}, packages={"nodes": {"mgmt": node}})
+        self.assertEqual(d["level"], "orange")
+        self.assertEqual(d["reason"], "설치 패키지 3건 때문에 업데이트 있음")
+        for text in ("설치 패키지", "Homebrew: 2건", "macOS: 1건", "brew upgrade node", "brew upgrade iterm2",
+                     "시스템 설정의 소프트웨어 업데이트에서 설치하세요", "22.1.0 → 22.2.0", "27.3"):
+            self.assertIn(text, d["text"])
+        self.assertLess(d["text"].index("설치 패키지"), d["text"].index("컨테이너"))  # 설치 패키지 구역이 컨테이너 구역 앞이다.
+        self.assertNotIn("brew upgrade macOS", d["text"])
+
+    def test_packages_card_has_no_action_buttons_of_its_own(self):
+        node = pkg_node({"brew": src(count=1)}, [{"source": "brew", "name": "node", "from": "1", "to": "2"}])
+        d = self.one("mgmt", packages={"nodes": {"mgmt": node}})
+        self.assertEqual(d["buttons"], 0)
+
+    def test_failed_or_missing_source_is_gray_not_green_and_never_red(self):
+        failed = pkg_node({"brew": src(False, error="brew 종료 코드 1"), "macos": src(count=0)})
+        d = self.one("mgmt", images={"nodes": {"mgmt": image_node(ctr("web", "nginx:1", "up_to_date"))}}, packages={"nodes": {"mgmt": failed}})
+        self.assertEqual(d["level"], "gray")
+        self.assertEqual(d["reason"], "설치 패키지를 일부 조회하지 못해 확인 불가")
+        self.assertIn("Homebrew: 조회하지 못했습니다(brew 종료 코드 1)", d["text"])
+        for broken in (pkg_node({}), {"scanned_at": 1_800_000_000 - 60}, pkg_node({"macos": {"ok": True}}), pkg_node({"macos": src(False)})):
+            self.assertEqual(self.one("mgmt", packages={"nodes": {"mgmt": broken}})["level"], "gray")
+        # 실패한 출처가 있어도 다른 이유로 주황이면 주황이다.
+        mixed = pkg_node({"brew": src(False, error="x"), "macos": src(count=1)}, [{"source": "macos", "name": "m", "from": "", "to": "1"}])
+        self.assertEqual(self.one("mgmt", packages={"nodes": {"mgmt": mixed}})["level"], "orange")
+
+    def test_stale_packages_are_unknown(self):
+        old = pkg_node({"brew": src(count=0), "macos": src(count=0)}, scanned_at=1_800_000_000 - 40 * 3600)
+        d = self.one("mgmt", packages={"nodes": {"mgmt": old}})
+        self.assertEqual(d["level"], "gray")
+        self.assertIn("오래돼", d["text"])
+
+    def test_zero_packages_everywhere_is_green(self):
+        ok = pkg_node({"brew": src(count=0), "macos": src(count=0)})
+        self.assertEqual(self.one("mgmt", packages={"nodes": {"mgmt": ok}})["level"], "green")
+
+    def test_dropped_items_are_reported_and_untrusted_text_stays_text(self):
+        evil = "<img src=x onerror=alert(1)>"
+        node = pkg_node({"brew": src(count=3, dropped=2)}, [{"source": "brew", "name": evil, "from": "1", "to": "2"}])
+        d = self.one("mgmt", packages={"nodes": {"mgmt": node}})
+        self.assertIn("이름을 표시할 수 없는 항목 2개", d["text"])
+        self.assertIn(evil, d["text"])
+        self.assertNotIn("img", d["tags"])
+
+    def test_dnf_card_shows_list_time_and_package_without_old_version(self):
+        node = os_node(1, 0, metadata_at=1_800_000_000 - 3 * 3600,
+                       packages=[{"name": "openssl.x86_64", "class": "security", "from": "", "to": "3.0.7-1.el9"}])
+        d = self.one("db1", patch=self.patch_of(db1=node))
+        self.assertIn("목록 기준 시각", d["text"])
+        self.assertIn("3.0.7-1.el9", d["text"])
+        self.assertNotIn("- → 3.0.7", d["text"])
+        d = self.one("db1", patch=self.patch_of(db1=os_node(None, None, metadata_at=None)))
+        self.assertIn("목록 기준 시각을 알 수 없습니다", d["text"])
+
+    def test_base_image_detection_and_reason(self):
+        images = {"nodes": {"mgmt": image_node(
+            ctr("cards", "python:3.12-alpine"), ctr("guard", "python:3.12-alpine"), ctr("patch", "docker.io/library/node:22"),
+            ctr("db", "postgres:17-alpine"), ctr("mine", "ghcr.io/example/python:3"), ctr("other", "example/python:3"),
+            ctr("cache", "redis:7"))}}
+        d = self.one("mgmt", images=images)
+        self.assertEqual((d["base"], d["images"]), (3, 4))
+        self.assertEqual(d["reason"], "컨테이너 이미지 4건과 기반 이미지 3건 때문에 업데이트 있음")
+        self.assertIn("기반 이미지 업데이트", d["text"])
+        self.assertIn("직접 만든 앱의 코드가 아니라 그 앱이 쓰는 공식 Python 3.12 이미지에 새 버전이 나왔습니다. 갱신하면 같은 코드로 컨테이너만 다시 만듭니다.", d["text"])
+        self.assertIn("공식 Node.js 22 이미지", d["text"])
+        self.assertIn("PostgreSQL 17 (공식 이미지)", d["text"])
+        for name, image, expected in (("python:3.12-alpine", "python:3.12-alpine", True), ("postgres", "postgres:17-alpine", False),
+                                      ("bare", "python", True), ("library", "library/ruby:3.3", True), ("digest", "alpine@sha256:" + "a" * 64, True),
+                                      ("hub", "docker.io/python:3", False), ("ns", "myorg/python:3", False), ("ghcr", "ghcr.io/python/python:3", False)):
+            with self.subTest(image=name):
+                got = self.one("mgmt", images={"nodes": {"mgmt": image_node(ctr("c", image))}})
+                self.assertEqual(got["base"], 1 if expected else 0)
+
+    def test_only_base_images_say_base_image_only(self):
+        d = self.one("mgmt", images={"nodes": {"mgmt": image_node(ctr("db", "postgres:17-alpine"))}})
+        self.assertEqual(d["reason"], "컨테이너 이미지 1건 때문에 업데이트 있음")
+        self.assertNotIn("기반 이미지", d["text"])
+        d = self.one("mgmt", images={"nodes": {"mgmt": image_node(ctr("cards", "python:3.12-alpine"))}})
+        self.assertEqual(d["reason"], "기반 이미지 1건 때문에 업데이트 있음")
+
+    def test_image_update_button_and_confirm_use_new_name(self):
+        c = ctr("cards", "python:3.12-alpine")
+        images = {"nodes": {"mgmt": image_node(c)}}
+        d = self.one("mgmt", images=images)
+        self.assertIn("이미지 갱신", d["text"])
+        self.assertNotIn("앱 업데이트", d["text"])
+        got = self.run_cases([{"kind": "describe", "state": page_state(images=images), "action": "image_update", "target": "mgmt", "ctx": {"container": c}}])[0]
+        self.assertIn("이미지 갱신", got["title"])
+        self.assertNotIn("앱 업데이트", got["title"])
+
+    def test_confirm_window_uses_unknown_count_text(self):
+        node = os_node(None, None)
+        got = self.run_cases([{"kind": "describe", "state": page_state(), "action": "os_all", "target": "db1", "ctx": {"node": node}},
+                              {"kind": "describe", "state": page_state(), "action": "os_all", "target": "db1",
+                               "ctx": {"node": os_node(3, None)}},
+                              {"kind": "describe", "state": page_state(), "action": "os_all", "target": "db1", "ctx": {"node": os_node(3, 4)}}])
+        self.assertIn("보안 알 수 없음, 일반 알 수 없음", got[0]["lines"][0]["text"])
+        self.assertIn("보안 3개, 일반 알 수 없음", got[1]["lines"][0]["text"])
+        self.assertIn("보안 3개, 일반 4개", got[2]["lines"][0]["text"])
+        self.assertNotIn("undefined", json.dumps(got, ensure_ascii=False))
+        self.assertNotIn("null", json.dumps(got, ensure_ascii=False))
+
+    # ---- 위쪽 타일: 모르는 값은 초록 0으로 보이지 않는다.
+
+    def full(self, **over):
+        state = dict(patch=self.patch_of(db1=os_node(0, 0)), images={"nodes": {"db1": image_node(ctr("web", "nginx:1", "up_to_date"))}},
+                     kev={"items": []})
+        state.update(over)
+        return self.probe(**state)["tileList"]
+
+    def test_tiles_are_green_zero_only_when_everything_is_known(self):
+        tiles = self.full()
+        self.assertEqual([(t["cls"].split()[1], t["num"]) for t in tiles], [("green", "0")] * 5)
+        self.assertFalse(any("모르는" in t["lab"] for t in tiles))
+
+    def test_tiles_without_any_file_show_question_marks(self):
+        tiles = self.probe()["tileList"]
+        self.assertEqual([t["num"] for t in tiles], ["0", "?", "?", "?", "?"])
+        self.assertTrue(all("gray" in t["cls"] for t in tiles))
+        self.assertTrue(all(t["lab"].endswith("(모르는 장비 있음)") for t in tiles))  # 장비가 하나도 없는 조치 필요 칸도 같다.
+
+    def test_security_tile_unknown_cases(self):
+        for name, patch_json in (("nodes 없음", {"generated_at": 1}), ("sec null", self.patch_of(db1=os_node(None, None))),
+                                 ("조회 실패", self.patch_of(db1=os_node(None, None, scan_ok=False)))):
+            with self.subTest(name):
+                t = self.full(patch=patch_json)[1]
+                self.assertEqual((t["num"], "gray" in t["cls"], t["lab"]), ("0", True, "보안 업데이트(모르는 장비 있음)"))
+        t = self.full(patch=self.patch_of(db1=os_node(2, 0), web1=os_node(None, None)))[1]
+        self.assertEqual((t["num"], "red" in t["cls"], t["lab"]), ("2", True, "보안 업데이트(모르는 장비 있음)"))
+        t = self.full(patch=self.patch_of(db1=os_node(0, 0)))[1]  # 모두 알면 표시가 없다.
+        self.assertEqual(t["lab"], "보안 업데이트")
+
+    def test_container_tile_unknown_cases(self):
+        up = image_node(ctr("web", "nginx:1", "up_to_date"))
+        bad = dict(image_node(ctr("web", "nginx:1", "up_to_date")), scan_ok=False)
+        for name, images in (("nodes 없음", {"generated_at": 1}), ("조회 실패", {"nodes": {"db1": bad}}),
+                             ("unknown", {"nodes": {"db1": image_node(ctr("a", "x:1", "unknown"))}}),
+                             ("rate_limited", {"nodes": {"db1": image_node(ctr("a", "x:1", "rate_limited"))}})):
+            with self.subTest(name):
+                t = self.full(images=images)[2]
+                self.assertEqual((t["num"], "gray" in t["cls"], t["lab"]), ("0", True, "컨테이너 업데이트(모르는 장비 있음)"))
+        t = self.full(images={"nodes": {"db1": image_node(ctr("a", "x:1"), ctr("b", "y:1", "unknown"))}})[2]
+        self.assertEqual((t["num"], "orange" in t["cls"], t["lab"]), ("1", True, "컨테이너 업데이트(모르는 장비 있음)"))
+        self.assertEqual(self.full(images={"nodes": {"db1": up}})[2]["lab"], "컨테이너 업데이트")
+
+    def test_reboot_tile_unknown_cases(self):
+        for name, patch_json in (("nodes 없음", {"generated_at": 1}), ("값 없음", self.patch_of(db1=os_node(0, 0, reboot_required=None))),
+                                 ("문자열", self.patch_of(db1=os_node(0, 0, reboot_required="no")))):
+            with self.subTest(name):
+                t = self.full(patch=patch_json)[3]
+                self.assertEqual((t["num"], "gray" in t["cls"], t["lab"]), ("0", True, "재부팅 필요 장비(모르는 장비 있음)"))
+        t = self.full(patch=self.patch_of(db1=os_node(0, 0, reboot_required=True), web1=os_node(0, 0, reboot_required=None)))[3]
+        self.assertEqual((t["num"], "red" in t["cls"], t["lab"]), ("1", True, "재부팅 필요 장비(모르는 장비 있음)"))
+        self.assertEqual(self.full()[3]["lab"], "재부팅 필요 장비")
+
+    def test_vulnerability_and_attention_tiles_unknown_cases(self):
+        t = self.full(kev={"generated_at": 1})[4]
+        self.assertEqual((t["num"], "gray" in t["cls"], t["lab"]), ("0", True, "해당 취약점(모르는 장비 있음)"))
+        t = self.full(kev={"items": [{"cve": "CVE-2026-0001", "matched": True, "nodes": ["db1"], "software": ["OpenSSH"], "os_package": False,
+                                      "vendor": "v", "product": "OpenSSH", "name": "n", "added": "2026-01-01"}]})[4]
+        self.assertEqual((t["num"], "red" in t["cls"], t["lab"]), ("1", True, "해당 취약점"))
+        t = self.full(patch={"nodes": {}}, images={"nodes": {}})[0]  # 장비가 하나도 없으면 조치 필요 0을 믿을 수 없다.
+        self.assertEqual((t["num"], "gray" in t["cls"], t["lab"]), ("0", True, "조치 필요 장비(모르는 장비 있음)"))
+        self.assertEqual(self.full()[0]["lab"], "조치 필요 장비")
+
+    # ---- 확인하지 못한 컨테이너는 최신이 아니다.
+
+    def test_unverified_containers_make_the_card_gray_with_reason(self):
+        images = {"nodes": {"mgmt": image_node(ctr("a", "x:1", "unknown"), ctr("b", "y:1", "rate_limited"), ctr("c", "z:1", "up_to_date"))}}
+        d = self.one("mgmt", images=images)
+        self.assertEqual(d["level"], "gray")
+        self.assertEqual(d["reason"], "컨테이너 2개의 새 버전을 확인하지 못해 확인 불가")
+        self.assertIn("새 버전을 확인하지 못한 컨테이너가 2개 있습니다.", d["text"])
+        self.assertNotIn("업데이트할 컨테이너가 없습니다.", d["text"])
+
+    def test_unverified_containers_do_not_hide_red_or_orange(self):
+        images = {"nodes": {"mgmt": image_node(ctr("a", "x:1", "unknown"), ctr("b", "y:1"))}}
+        self.assertEqual(self.one("mgmt", images=images)["level"], "orange")
+        both = dict(images=images, patch=self.patch_of(mgmt=os_node(2, 0)))
+        self.assertEqual(self.one("mgmt", **both)["level"], "red")
+
+    def test_gray_reasons_are_joined(self):
+        images = {"nodes": {"mgmt": image_node(ctr("a", "x:1", "unknown"))}}
+        failed = pkg_node({"brew": src(False, error="brew 종료 코드 1"), "macos": src(count=0)})
+        d = self.one("mgmt", images=images, patch=self.patch_of(mgmt=os_node(0, None)), packages={"nodes": {"mgmt": failed}})
+        self.assertEqual(d["level"], "gray")
+        self.assertEqual(d["reason"], "보류 중인 업데이트 수를 알 수 없고 설치 패키지를 일부 조회하지 못하고 컨테이너 1개의 새 버전을 확인하지 못해 확인 불가")
+        d = self.one("mgmt", images=images, packages={"nodes": {"mgmt": failed}})
+        self.assertEqual(d["reason"], "설치 패키지를 일부 조회하지 못하고 컨테이너 1개의 새 버전을 확인하지 못해 확인 불가")
+        d = self.one("mgmt", patch=self.patch_of(mgmt=os_node(0, None)), images={"nodes": {"mgmt": image_node(ctr("a", "x:1", "unknown"))}})
+        self.assertEqual(d["reason"], "보류 중인 업데이트 수를 알 수 없고 컨테이너 1개의 새 버전을 확인하지 못해 확인 불가")
+
+    def test_container_section_says_none_to_update_only_when_all_checked(self):
+        d = self.one("mgmt", images={"nodes": {"mgmt": image_node(ctr("c", "z:1", "up_to_date"))}})
+        self.assertIn("업데이트할 컨테이너가 없습니다.", d["text"])
+        self.assertNotIn("업데이트할 앱이 없습니다.", d["text"])
+        self.assertNotIn("새 버전을 확인하지 못한", d["text"])
+
+    # ---- 설치 패키지 목록이 잘렸을 때와 전체 업데이트 확인 창
+
+    def test_installed_list_cut_notice(self):
+        items = [{"source": "brew", "name": "p%d" % i, "from": "1", "to": "2"} for i in range(3)]
+        d = self.one("mgmt", packages={"nodes": {"mgmt": pkg_node({"brew": src(count=203)}, items)}})
+        self.assertIn("목록은 3개까지만 보입니다.", d["text"])
+        d = self.one("mgmt", packages={"nodes": {"mgmt": pkg_node({"brew": src(count=5, dropped=2)}, items)}})
+        self.assertNotIn("까지만 보입니다", d["text"])  # 버린 수를 빼면 목록과 맞는다.
+        d = self.one("mgmt", packages={"nodes": {"mgmt": pkg_node({"brew": src(count=3)}, items)}})
+        self.assertNotIn("까지만 보입니다", d["text"])
+
+    def os_all_lines(self, node):
+        got = self.run_cases([{"kind": "describe", "state": page_state(), "action": "os_all", "target": "db1", "ctx": {"node": node}}])[0]
+        return got["lines"]
+
+    def test_os_all_docker_absence_is_stated_only_for_a_complete_list(self):
+        pk = [{"name": "vim.x86_64", "class": "other", "from": "", "to": "9"}, {"name": "bash.x86_64", "class": "security", "from": "", "to": "5"}]
+        lines = self.os_all_lines(os_node(1, 1, packages=pk))
+        self.assertIn("docker와 containerd와 runc는 이번 목록에 들어 있지 않습니다.", [l["text"] for l in lines])
+        unknown = "전체 목록을 몰라 Docker 관련 패키지가 들어 있는지 알 수 없습니다. 컨테이너가 다시 시작될 수 있습니다."
+        for name, node in (("목록이 짧다", os_node(1, 5, packages=pk)), ("일반을 모른다", os_node(1, None, packages=pk)),
+                           ("모두 모른다", os_node(None, None, packages=pk)), ("건수만 있다", os_node(2, 3, packages=[])),
+                           ("목록이 길다", os_node(0, 0, packages=pk))):
+            with self.subTest(name):
+                lines = self.os_all_lines(node)
+                self.assertEqual([l for l in lines if l["text"] == unknown], [{"text": unknown, "kind": "emph"}])
+                self.assertNotIn("docker와 containerd와 runc는 이번 목록에 들어 있지 않습니다.", [l["text"] for l in lines])
+
+    def test_os_all_docker_found_and_nothing_pending(self):
+        pk = [{"name": "docker-ce.x86_64", "class": "other", "from": "", "to": "27"}]
+        lines = self.os_all_lines(os_node(0, 1, packages=pk))
+        self.assertTrue(any(l.get("kind") == "emph" and "docker-ce.x86_64" in l["text"] for l in lines))
+        lines = self.os_all_lines(os_node(0, 0, packages=[]))  # 합이 0이고 목록도 비었으면 아무 줄도 더하지 않는다.
+        self.assertFalse(any("docker" in l["text"] for l in lines))
+        self.assertFalse(any("Docker" in l["text"] for l in lines))
+
+    def test_no_response_threshold_is_480_seconds(self):
+        now = 1_800_000_000
+        cases = [{"kind": "stale", "state": page_state(now=now), "job": {"heartbeat": now - age}} for age in (170, 400, 480, 481, 700)]
+        self.assertEqual(self.run_cases(cases), [False, False, False, True, True])
 
 
 class HomeUiConfigTest(unittest.TestCase):

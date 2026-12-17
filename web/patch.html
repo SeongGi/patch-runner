@@ -43,6 +43,7 @@
   .tile { display:flex; gap:12px; align-items:center; background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px 16px; min-width:0; box-shadow:var(--shadow); }
   .tile > span:first-child { display:flex; padding:8px; border-radius:10px; background:var(--gray-bg); }
   .tile.red > span:first-child { background:var(--danger-bg); } .tile.orange > span:first-child { background:var(--warn-bg); } .tile.green > span:first-child { background:var(--ok-bg); }
+  .tile.gray .num { color:var(--muted); }
   .tile .num { font-size:28px; font-weight:700; line-height:1; letter-spacing:-.02em; }
   .tile .lab { font-size:12.5px; color:var(--muted); line-height:1.3; margin-top:4px; }
   .scan { display:flex; flex-direction:column; justify-content:center; gap:6px; align-items:flex-end; background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:12px 16px; box-shadow:var(--shadow); }
@@ -102,6 +103,8 @@
   .nums { display:flex; gap:20px; align-items:flex-end; flex-wrap:wrap; }
   .nums .n { font-size:26px; font-weight:700; line-height:1; letter-spacing:-.02em; }
   .nums .l { font-size:12px; color:var(--muted); margin-top:2px; }
+  .nums .n.unk { font-size:15px; line-height:26px; font-weight:600; letter-spacing:0; color:var(--muted); }
+  .pkg .cmd { color:var(--muted); font-size:11.5px; overflow-wrap:anywhere; }
   .bar { height:6px; background:var(--inset); border-radius:999px; overflow:hidden; display:flex; }
   .bar i { display:block; height:100%; } .bar .s { background:var(--danger); } .bar .o { background:var(--warn); } .bar .g { background:var(--ok); width:100%; }
   .badge { display:inline-flex; gap:6px; align-items:center; font-size:13px; font-weight:700; padding:3px 10px; border-radius:999px; border:1px solid transparent; color:var(--danger); background:var(--danger-bg); width:fit-content; }
@@ -158,6 +161,34 @@
   .modal p.note { color:var(--warn); }
   .modal .actions { display:flex; justify-content:flex-end; gap:8px; margin-top:18px; }
 
+  /* 서버 추가 창 */
+  .modal.setup { max-width:640px; }
+  .setup .field { display:block; margin:12px 0 0; min-width:0; }
+  .setup .field label { display:block; font-size:13px; font-weight:600; }
+  .setup input[type=text] { display:block; width:100%; margin-top:4px; font:inherit; font-size:14px; color:var(--text); background:var(--panel); border:1px solid var(--line-strong); border-radius:8px; padding:7px 10px; }
+  .setup input[type=text]:focus { outline:2px solid var(--accent); outline-offset:1px; }
+  .setup .ferr { color:var(--danger); font-size:12.5px; min-height:0; margin-top:3px; }
+  .setup .kinds { display:flex; flex-wrap:wrap; gap:6px 16px; margin-top:4px; }
+  .setup .kinds label, .setup .keyopt { font-weight:500; font-size:14px; display:flex; gap:6px; align-items:center; }
+  .setup .keyopt { margin-top:12px; }
+  .setup .recent { display:flex; flex-direction:column; gap:6px; margin-bottom:6px; }
+  .setup .recent button { display:flex; flex-wrap:wrap; gap:4px 12px; align-items:baseline; width:100%; text-align:left; font-weight:500; font-size:13px; }
+  .setup .recent .when { color:var(--muted); font-variant-numeric:tabular-nums; }
+  .setup .recent .st { margin-left:auto; font-weight:600; }
+  .setup .scroll { overflow-x:auto; max-width:100%; }
+  .setup table { border-collapse:collapse; width:100%; font-size:13px; margin:10px 0; }
+  .setup th, .setup td { text-align:left; padding:5px 8px; border-top:1px solid var(--line); vertical-align:top; }
+  .setup td.mark { width:1.5em; font-weight:700; white-space:nowrap; }
+  .setup h4 { margin:14px 0 4px; font-size:13.5px; }
+  .setup pre { margin:0; padding:9px 11px; background:var(--inset); border:1px solid var(--line); border-radius:8px; font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; overflow-x:auto; white-space:pre; overflow-wrap:normal; max-width:100%; }
+  .setup .copyrow { display:flex; gap:10px; align-items:center; margin-top:6px; }
+  .setup .copyrow .muted { font-size:12.5px; }
+  .setup .advice { margin:6px 0 0; padding-left:18px; font-size:13px; }
+  .setup .warn { color:var(--warn); font-size:13px; margin:4px 0; }
+  .banner.ok { border-color:var(--ok); background:var(--ok-bg); color:var(--ok); }
+  .setup .banner { margin:0 0 8px; }
+  .setup .advice, .setup .warn, .setup .banner, .setup td, .setup p { overflow-wrap:anywhere; }
+
   @media (max-width:900px) { .band { grid-template-columns:1fr; } .scan { flex-direction:row; justify-content:space-between; align-items:center; flex-wrap:wrap; } .tiles { grid-template-columns:repeat(3,minmax(0,1fr)); } }
   @media (max-width:640px) {
     .stepper { flex-direction:column; }
@@ -185,6 +216,7 @@
     <div class="scan">
       <span id="scanAge" class="muted"></span>
       <button id="rescan" class="primary">지금 다시 조회</button>
+      <button id="addServer" type="button">서버 추가</button>
       <span id="msg"></span>
     </div>
   </div>
@@ -197,7 +229,7 @@
   <div id="others"></div>
 </main>
 <script>
-const ACTION_NAME = { rescan: '다시 조회', os_security: '보안 업데이트', os_all: '전체 업데이트', reboot: '재부팅', image_update: '앱 업데이트', vuln_ack: '조치함 표시', vuln_unack: '조치함 취소' };
+const ACTION_NAME = { rescan: '다시 조회', os_security: '보안 업데이트', os_all: '전체 업데이트', reboot: '재부팅', image_update: '이미지 갱신', vuln_ack: '조치함 표시', vuln_unack: '조치함 취소' };
 const JOB_NAME = { queued: '대기', running: '실행 중', done: '완료', warning: '주의', failed: '실패', rejected: '거절됨', interrupted: '중단됨' };
 const JOB_LOOK = { done: ['check', 'green'], warning: ['alert', 'orange'], interrupted: ['alert', 'orange'], failed: ['x', 'red'], rejected: ['x', 'red'] };
 const APP_STATUS = {
@@ -206,6 +238,10 @@ const APP_STATUS = {
 };
 const IMAGE_OK = ['update_available', 'up_to_date', 'unknown', 'rate_limited'];
 const LEVEL_NAME = { red: '조치 필요', orange: '업데이트 있음', green: '최신', gray: '확인 불가' };
+// 관리 호스트에 직접 설치한 패키지의 출처 이름이다. patchd의 packages.json이 sources에 이 키로 결과를 적는다.
+const PKG_SOURCES = { brew: 'Homebrew', macos: 'macOS' };
+// 언어 실행 환경과 배포판의 공식 이미지다. 직접 만든 앱이 이 이미지 위에서 돌 때가 많아 "기반 이미지"로 따로 센다.
+const BASE_IMAGES = { python: 'Python', node: 'Node.js', golang: 'Go', ruby: 'Ruby', php: 'PHP', openjdk: 'OpenJDK', 'eclipse-temurin': 'Eclipse Temurin', alpine: 'Alpine', debian: 'Debian', ubuntu: 'Ubuntu', busybox: 'BusyBox' };
 // 장비 이름, 앱 이름, 주의 문구, 관리 호스트 이름은 서버가 /api/status의 ui로 내려 준다(ui.json 파일).
 // 없는 값은 아래 기본값을 쓴다: 호스트 이름 "관리 서버", 장비 이름은 id, 부제는 빈 칸, 아이콘은 server, 앱 이름은 컨테이너 이름.
 const DEFAULT_HOST_NAME = '관리 서버';
@@ -233,6 +269,8 @@ function cautionMatches(rule, c) {
 }
 function cautionReason(c) { return list(ui().cautions).find((rule) => cautionMatches(dict(rule), c))?.text ?? CAUTION_FALLBACK; }
 const STALE_SECONDS = 36 * 3600;
+// 작업이 응답 없음으로 보이는 기준이다. 서버 조회 한 번이 몇 분 걸릴 수 있어 8분으로 둔다.
+const HEARTBEAT_STALE_SECONDS = 480;
 const DOCKER_PKG = /^(docker|containerd|runc)/i;
 const CVE_RE = /^CVE-[0-9]{4}-[0-9]{4,}$/;
 const VERSION_NAME = { synology_dsm: 'DSM' };
@@ -348,6 +386,16 @@ function officialDb(c) {
   const major = /^([0-9]+)/.exec(m[2] ?? '');
   return { product: OFFICIAL_DB[m[1]], major: major ? major[1] : null };
 }
+// 저장소 주소가 없는 이름과 docker.io/library/만 인정한다. 다른 저장소나 사용자 이름이 붙은 이미지는 기반 이미지가 아니다.
+function baseImage(c) {
+  const m = /^(?:docker\.io\/library\/|library\/)?([a-z0-9-]+)(?::([A-Za-z0-9._-]+))?(?:@sha256:[0-9a-f]{64})?$/.exec(String(c.image ?? ''));
+  if (!m || !own(BASE_IMAGES, m[1])) return null;
+  const version = /^[0-9]+(?:\.[0-9]+)*/.exec(m[2] ?? '');
+  return { product: BASE_IMAGES[m[1]], version: version ? version[0] : null };
+}
+function baseNote(base) {
+  return `직접 만든 앱의 코드가 아니라 그 앱이 쓰는 공식 ${base.product}${base.version ? ' ' + base.version : ''} 이미지에 새 버전이 나왔습니다. 갱신하면 같은 코드로 컨테이너만 다시 만듭니다.`;
+}
 function dbNote(c, db) {
   const owner = c.project ? `${plain(c.project)} 앱이 쓰는 ` : '';
   const pin = db.major ? ` 태그가 ${db.major}에 묶여 있어 같은 메이저 버전 안의 패치만 받습니다.` : ' 태그에 메이저 버전이 없어 큰 버전이 바뀔 수 있습니다.';
@@ -370,7 +418,7 @@ function keyOf(action, target, project, service, cve) { return [action, target, 
 function activeKeys() {
   const keys = new Set();
   for (const j of list(dict(st.jobs).jobs)) if (j.status === 'queued' || j.status === 'running') keys.add(keyOf(j.action, j.target, j.project, j.service, j.cve));
-  for (const r of list(st.requests)) keys.add(keyOf(r.action, r.target, r.project, r.service, r.cve));
+  for (const r of list(st.requests)) if (r.action !== 'setup_check') keys.add(keyOf(r.action, r.target, r.project, r.service, r.cve));
   return keys;
 }
 // 버튼이 꺼져야 하는 이유를 돌려준다. 켜져 있어야 하면 빈 문자열이다(서버가 같은 규칙으로 다시 검사한다).
@@ -434,11 +482,28 @@ function vulnState(m, k) {
   return { k, state: 'open', unknownSec: k.os_package === true && m.sec === null, verdict, vn };
 }
 
+// 설치 패키지 노드를 건수와 실패 여부로 줄인다. 출처가 없거나 실패했거나 조회한 지 오래됐으면 건수를 믿지 않는다.
+function pkgSummary(pk) {
+  if (pk === null) return { pkgItems: [], pkgTotal: 0, pkgDropped: 0, pkgFailed: false, pkgStale: false };
+  const sources = Object.values(dict(pk.sources)).map(dict);
+  const items = list(pk.items).filter((i) => i !== null && typeof i === 'object');
+  const scanned = num(pk.scanned_at);
+  const stale = scanned === null || st.now - scanned > STALE_SECONDS;
+  return {
+    pkgItems: items,
+    pkgTotal: Math.max(sources.reduce((a, s) => a + (num(s.count) ?? 0), 0), items.length),
+    pkgDropped: sources.reduce((a, s) => a + (num(s.dropped) ?? 0), 0),
+    pkgFailed: stale || !sources.length || sources.some((s) => s.ok !== true || num(s.count) === null),
+    pkgStale: stale,
+  };
+}
+
 function buildDevices() {
   const ids = [];
   const add = (id) => { if (typeof id === 'string' && id && !ids.includes(id)) ids.push(id); };
   Object.keys(dict(dict(st.patch).nodes)).forEach(add);
   Object.keys(dict(dict(st.images).nodes)).forEach(add);
+  Object.keys(dict(dict(st.packages).nodes)).forEach(add);
   const kevs = matchedKev();
   kevs.forEach((k) => list(k.nodes).forEach(add));
   const order = deviceOrder();
@@ -448,8 +513,9 @@ function buildDevices() {
     const os = dict(dict(st.patch).nodes)[id] ?? null;
     const img = dict(dict(st.images).nodes)[id] ?? null;
     const pend = dict(os?.pending);
+    const pk = dict(dict(st.packages).nodes)[id];
     const m = {
-      id, os, img,
+      id, os, img, pkgs: pk && typeof pk === 'object' && !Array.isArray(pk) ? pk : null,
       apps: list(img?.containers),
       sec: num(pend.security), other: num(pend.other),
       vulns: kevs.filter((k) => list(k.nodes).includes(id)),
@@ -459,24 +525,35 @@ function buildDevices() {
     m.vulnInfo = m.vulns.map((k) => vulnState(m, k)).sort((a, b) => VULN_RANK[a.state] - VULN_RANK[b.state]);
     m.redVulns = m.vulnInfo.filter((v) => v.state === 'open');
     m.appUpdates = m.apps.filter((c) => c.status === 'update_available');
-    m.unknownCount = os !== null && os.scan_ok === true && m.sec === null && m.other === null;
+    m.baseUpdates = m.appUpdates.filter((c) => baseImage(c) !== null);
+    m.imageUpdates = m.appUpdates.filter((c) => baseImage(c) === null);
+    // 새 버전을 확인하지 못한 컨테이너다. 업데이트가 없다는 말이 아니므로 초록을 줄 수 없다.
+    m.unverified = m.apps.filter((c) => c.status === 'unknown' || c.status === 'rate_limited');
+    // 보안과 일반 가운데 하나라도 모르면 초록을 줄 수 없다. 모르는 칸을 0으로 읽으면 낡은 값이 최신으로 보인다.
+    m.unknownCount = os !== null && os.scan_ok === true && (m.sec === null || m.other === null);
+    Object.assign(m, pkgSummary(m.pkgs));
     if (m.failed || m.redVulns.length || m.sec > 0 || m.reboot) m.level = 'red';
-    else if (m.other > 0 || m.appUpdates.length) m.level = 'orange';
-    else if (m.unknownCount) m.level = 'gray';
+    else if (m.other > 0 || m.appUpdates.length || m.pkgTotal > 0) m.level = 'orange';
+    else if (m.unknownCount || m.pkgFailed || m.unverified.length) m.level = 'gray';
     else m.level = 'green';
     const reboot = list(dict(st.jobs).jobs).find((j) => j.status === 'running' && j.action === 'reboot' && j.target === id);
     const stepKey = reboot ? activeStep(reboot)?.key : null;
     m.rebooting = reboot && ['reboot', 'down', 'up'].includes(stepKey) ? reboot : null;
     if (m.rebooting) m.level = 'gray';
-    if (!m.os && !m.img && m.level === 'green') m.lampText = '조치 완료';
+    if (!m.os && !m.img && !m.pkgs && m.level === 'green') m.lampText = '조치 완료';
     return m;
   });
 }
 
 // 맨 위 요약 띠
 
-function tile(iconName, value, label, cls) {
-  return el('div', { class: 'tile ' + cls }, el('span', { class: cls }, icon(iconName, 26)), el('div', {}, el('div', { class: 'num ' + cls }, String(value)), el('div', { class: 'lab' }, label)));
+// 자료 파일이 아예 없는지(null이거나 객체가 아님) 본다.
+function missing(file) { return file === null || typeof file !== 'object' || Array.isArray(file); }
+// 값을 모르면서 0이면 초록 0으로 보이지 않게 회색으로 두고 이름 뒤에 표시한다. 자료 파일이 없으면 숫자 자리를 ?로 둔다.
+function tile(iconName, value, label, cls, unknown, noFile) {
+  const shown = noFile ? '?' : String(value);
+  const color = noFile || (unknown && !value) ? 'gray' : cls;
+  return el('div', { class: 'tile ' + color }, el('span', { class: color }, icon(iconName, 26)), el('div', {}, el('div', { class: 'num ' + color }, shown), el('div', { class: 'lab' }, unknown || noFile ? label + '(모르는 장비 있음)' : label)));
 }
 function renderBand(devs) {
   const red = devs.filter((d) => d.level === 'red').length;
@@ -486,12 +563,21 @@ function renderBand(devs) {
   const redCves = new Set();
   devs.forEach((d) => d.redVulns.forEach((v) => redCves.add(v.k.cve)));
   const vulns = redCves.size;
+  const noPatch = missing(st.patch);
+  const noImages = missing(st.images);
+  const noKev = missing(st.kev);
+  const patchNodes = !noPatch && !missing(st.patch.nodes);
+  const imageNodes = !noImages && !missing(st.images.nodes);
+  const secUnknown = !patchNodes || devs.some((d) => d.os && d.sec === null);
+  const appsUnknown = !imageNodes || devs.some((d) => (d.img && d.img.scan_ok !== true) || d.unverified.length > 0);
+  const rebootUnknown = !patchNodes || devs.some((d) => d.os && typeof d.os.reboot_required !== 'boolean');
+  const vulnUnknown = noKev || !Array.isArray(st.kev.items);
   $('#tiles').replaceChildren(
-    tile('alert', red, '조치 필요 장비', red ? 'red' : 'green'),
-    tile('shield', sec, '보안 업데이트', sec ? 'red' : 'green'),
-    tile('box', apps, '앱 업데이트', apps ? 'orange' : 'green'),
-    tile('power', reboot, '재부팅 필요 장비', reboot ? 'red' : 'green'),
-    tile('bug', vulns, '해당 취약점', vulns ? 'red' : 'green'));
+    tile('alert', red, '조치 필요 장비', red ? 'red' : 'green', devs.length === 0, false),
+    tile('shield', sec, '보안 업데이트', sec ? 'red' : 'green', secUnknown, noPatch),
+    tile('box', apps, '컨테이너 업데이트', apps ? 'orange' : 'green', appsUnknown, noImages),
+    tile('power', reboot, '재부팅 필요 장비', reboot ? 'red' : 'green', rebootUnknown, noPatch),
+    tile('bug', vulns, '해당 취약점', vulns ? 'red' : 'green', vulnUnknown, noKev));
   const at = dict(st.patch).generated_at;
   const age = at ? st.now - at : null;
   const label = $('#scanAge');
@@ -523,7 +609,7 @@ function progressBar(value, thin) {
   const bar = el('div', { class: 'pbar' + (thin ? ' thin' : '') + (known ? '' : ' ind') }, el('i', { style: known ? `width:${pct}%` : '' }));
   return thin ? bar : el('div', { class: 'pline' }, bar, el('span', { class: 'pct' }, known ? pct + '%' : ''));
 }
-function isStale(j) { return typeof j.heartbeat === 'number' && st.now - j.heartbeat > 180; }
+function isStale(j) { return typeof j.heartbeat === 'number' && st.now - j.heartbeat > HEARTBEAT_STALE_SECONDS; }
 
 function runCard(j) {
   const since = j.started ?? j.created;
@@ -562,7 +648,7 @@ function renderProgress() {
   const running = list(jobs).filter((x) => x.status === 'running');
   for (const j of running) box.append(runCard(j));
   const queued = list(jobs).filter((x) => x.status === 'queued').reverse();
-  const waiting = list(st.requests).filter((r) => !String(r.action).startsWith('vuln_'));
+  const waiting = list(st.requests).filter((r) => !String(r.action).startsWith('vuln_') && r.action !== 'setup_check');
   if (queued.length || waiting.length) {
     const row = el('div', { class: 'queue' }, el('span', { class: 'muted' }, el('span', { class: 'gray' }, icon('clock', 14)), ' 대기'));
     queued.forEach((j, i) => row.append(chip(`${devName(j.target)} ${jobAction(j)} ${queueText(i, running.length)}`)));
@@ -599,11 +685,18 @@ function levelReason(m) {
     if (m.failed) parts.push('조회 실패');
   } else if (m.level === 'orange') {
     if (m.other > 0) parts.push(`일반 업데이트 ${m.other}건`);
-    if (m.appUpdates.length) parts.push(`앱 업데이트 ${m.appUpdates.length}건`);
+    if (m.imageUpdates.length) parts.push(`컨테이너 이미지 ${m.imageUpdates.length}건`);
+    if (m.baseUpdates.length) parts.push(`기반 이미지 ${m.baseUpdates.length}건`);
+    if (m.pkgTotal > 0) parts.push(`설치 패키지 ${m.pkgTotal}건`);
   } else if (m.level === 'gray') {
-    return '보류 중인 업데이트 수를 알 수 없어 확인 불가';
+    // 이유가 여러 개면 모두 잇는다. 각 이유는 [어간, 뒤에 이어질 때 어미, 끝에 올 때 어미]다.
+    const reasons = [];
+    if (m.unknownCount) reasons.push(['보류 중인 업데이트 수를 알 수 없', '고', '어']);
+    if (m.pkgFailed) reasons.push(['설치 패키지를 일부 조회하지 못', '하고', '해']);
+    if (m.unverified.length) reasons.push([`컨테이너 ${m.unverified.length}개의 새 버전을 확인하지 못`, '하고', '해']);
+    return reasons.map(([stem, mid, end], i) => stem + (i < reasons.length - 1 ? mid : end)).join(' ') + ' 확인 불가';
   } else {
-    return m.os || m.img ? '보류 중인 업데이트와 조치하지 않은 취약점이 없어 최신' : '해당 취약점이 모두 조치함이거나 버전 확인으로 해결됨';
+    return m.os || m.img || m.pkgs ? '보류 중인 업데이트와 조치하지 않은 취약점이 없어 최신' : '해당 취약점이 모두 조치함이거나 버전 확인으로 해결됨';
   }
   const head = parts.slice(0, -1).join(', ');
   const last = parts[parts.length - 1];
@@ -619,14 +712,20 @@ function osSection(m) {
   if (m.sec === null && m.other === null) {
     sec.append(el('div', { class: 'muted' }, '보류 중인 업데이트 수를 알 수 없습니다.'));
   } else {
-    const s = m.sec ?? 0; const o = m.other ?? 0; const total = s + o;
-    sec.append(el('div', { class: 'nums' },
-      el('div', {}, el('div', { class: 'n ' + (s ? 'red' : 'green') }, String(s)), el('div', { class: 'l' }, '보안')),
-      el('div', {}, el('div', { class: 'n ' + (o ? 'orange' : 'green') }, String(o)), el('div', { class: 'l' }, '일반'))));
-    sec.append(el('div', { class: 'bar', title: `보안 ${s}개와 일반 ${o}개` },
-      total ? el('i', { class: 's', style: `width:${(s / total) * 100}%` }) : el('i', { class: 'g' }),
-      total && o ? el('i', { class: 'o', style: `width:${(o / total) * 100}%` }) : null));
+    // 모르는 칸은 "알 수 없음"으로 그린다. 0으로 그리면 조회 실패가 최신으로 보인다.
+    const numCell = (value, cls, label) => el('div', {}, value === null ? el('div', { class: 'n unk' }, countText(null)) : el('div', { class: 'n ' + (value ? cls : 'green') }, String(value)), el('div', { class: 'l' }, label));
+    sec.append(el('div', { class: 'nums' }, numCell(m.sec, 'red', '보안'), numCell(m.other, 'orange', '일반')));
+    if (m.sec !== null && m.other !== null) {
+      const s = m.sec; const o = m.other; const total = s + o;
+      sec.append(el('div', { class: 'bar', title: `보안 ${s}개와 일반 ${o}개` },
+        total ? el('i', { class: 's', style: `width:${(s / total) * 100}%` }) : el('i', { class: 'g' }),
+        total && o ? el('i', { class: 'o', style: `width:${(o / total) * 100}%` }) : null));
+    } else {
+      sec.append(el('div', { class: 'muted' }, '일부 업데이트 수를 알 수 없습니다. 전체 목록을 읽지 못했을 수 있습니다.'));
+    }
   }
+  // dnf 서버의 건수는 저장소 캐시 기준이다. 캐시가 오래됐으면 patchd가 건수를 비우므로 기준 시각을 함께 보인다.
+  if (n.os === 'dnf') sec.append(el('div', { class: 'muted' }, num(n.metadata_at) === null ? '목록 기준 시각을 알 수 없습니다.' : `목록 기준 시각: ${fmtTime(n.metadata_at)}(${fmtAge(st.now - n.metadata_at)})`));
   if (m.reboot) sec.append(el('span', { class: 'badge' }, icon('power', 14), '재부팅 필요'));
   if (list(n.reboot_pkgs).length) sec.append(el('div', { class: 'muted' }, '재부팅이 필요한 패키지: ' + n.reboot_pkgs.join(', ')));
   const engine = n.auto_engine ? '동작 중' : '없음';
@@ -636,12 +735,40 @@ function osSection(m) {
   const pkgs = list(n.packages);
   if (pkgs.length) {
     sec.append(detailsBox('pkg:' + m.id, `보류 패키지 ${pkgs.length}개`, el('div', { class: 'pkgs' },
-      ...pkgs.map((p) => el('div', { class: 'pkg' }, el('span', { class: p.class === 'security' ? 'red' : '' }, plain(p.name)), el('span', {}, `${plain(p.from)} → ${plain(p.to)}`))))));
+      ...pkgs.map((p) => el('div', { class: 'pkg' }, el('span', { class: p.class === 'security' ? 'red' : '' }, plain(p.name)), el('span', {}, p.from ? `${plain(p.from)} → ${plain(p.to)}` : plain(p.to)))))));
   }
   sec.append(el('div', { class: 'btns' },
     actionButton(ACTION_NAME.os_security, why('os_security', n, null, m.id), () => ask('os_security', m.id, { node: n })),
     actionButton(ACTION_NAME.os_all, why('os_all', n, null, m.id), () => ask('os_all', m.id, { node: n })),
     actionButton(ACTION_NAME.reboot, why('reboot', n, null, m.id), () => ask('reboot', m.id, { node: n }), 'danger')));
+  return sec;
+}
+
+// 관리 호스트에 설치된 Homebrew와 macOS 업데이트다. 버튼은 없다. 실행 환경이 바뀌면 돌고 있는 작업이 깨질 수 있어 목록과 명령만 보인다.
+function pkgCommand(i) {
+  if (i.source === 'brew' || i.source === 'cask') return `brew upgrade ${plain(i.name)}`;
+  return '시스템 설정의 소프트웨어 업데이트에서 설치하세요';
+}
+function pkgSection(m) {
+  const pk = m.pkgs;
+  const sec = el('div', { class: 'sec' }, el('div', { class: 'sec-title' }, icon('chip', 15), '설치 패키지'));
+  sec.append(el('div', { class: 'muted' }, `Homebrew와 macOS의 업데이트입니다. 이 화면에서 설치하지 않으므로 터미널이나 시스템 설정에서 직접 실행하십시오.${num(pk.scanned_at) === null ? '' : ' 조회 ' + fmtTime(pk.scanned_at)}`));
+  const sources = dict(pk.sources);
+  for (const key of Object.keys(PKG_SOURCES)) {
+    const s = own(sources, key);
+    if (!s) continue;
+    const d = dict(s);
+    if (d.ok === true) sec.append(el('div', { class: num(d.count) === null ? 'gray' : d.count ? 'orange' : 'green' }, `${PKG_SOURCES[key]}: ${num(d.count) === null ? countText(null) : d.count + '건'}`));
+    else sec.append(el('div', { class: 'gray' }, `${PKG_SOURCES[key]}: 조회하지 못했습니다(${plain(d.error)})`));
+  }
+  if (!Object.keys(sources).length) sec.append(el('div', { class: 'gray' }, '조회 결과를 읽지 못했습니다.'));
+  if (m.pkgStale) sec.append(el('div', { class: 'orange muted' }, '조회한 지 오래돼 목록이 낡았을 수 있습니다.'));
+  if (m.pkgDropped > 0) sec.append(el('div', { class: 'muted' }, `이름을 표시할 수 없는 항목 ${m.pkgDropped}개`));
+  if (m.pkgTotal - m.pkgDropped > m.pkgItems.length) sec.append(el('div', { class: 'muted' }, `목록은 ${m.pkgItems.length}개까지만 보입니다.`));
+  if (m.pkgItems.length) {
+    sec.append(detailsBox('hpk:' + m.id, `업데이트 ${m.pkgItems.length}개 보기`, el('div', { class: 'pkgs' },
+      ...m.pkgItems.map((i) => el('div', { class: 'pkg' }, el('span', {}, plain(i.name), el('div', { class: 'cmd' }, pkgCommand(i))), el('span', {}, i.from ? `${plain(i.from)} → ${plain(i.to)}` : plain(i.to)))))));
+  }
   return sec;
 }
 
@@ -652,8 +779,10 @@ function appRow(m, c, folded) {
   const title = db ? `${db.product}${db.major ? ' ' + db.major : ''} (공식 이미지)` : appName(c);
   const info = el('div', { class: 'info' }, el('div', { class: 'aname', title: c.name }, title));
   if (db) info.append(el('div', { class: 'muted' }, appName(c)));
-  const chips = el('div', {}, folded ? chip(statusText, statusCls, STATUS_REASON[c.status]) : null, c.caution ? chip('⚠ 주의', 'orange') : null);
+  const base = c.status === 'update_available' ? baseImage(c) : null;
+  const chips = el('div', {}, folded ? chip(statusText, statusCls, STATUS_REASON[c.status]) : null, base ? chip('기반 이미지 업데이트', 'orange') : null, c.caution ? chip('⚠ 주의', 'orange') : null);
   if (chips.childNodes.length) info.append(chips);
+  if (base) info.append(el('div', { class: 'why orange' }, baseNote(base)));
   if (c.caution) info.append(el('div', { class: 'why orange' }, cautionReason(c)));
   if (folded && STATUS_REASON[c.status]) info.append(el('div', { class: 'why' }, STATUS_REASON[c.status]));
   if (c.note) info.append(el('div', { class: 'why' }, c.note));
@@ -671,7 +800,10 @@ function appSection(m) {
   const updates = [...m.appUpdates].sort(byName);
   const rest = m.apps.filter((c) => c.status !== 'update_available').sort(byName);
   if (!m.apps.length) sec.append(el('div', { class: 'muted' }, '컨테이너가 없습니다.'));
-  else if (!updates.length) sec.append(el('div', { class: 'green' }, '업데이트할 앱이 없습니다.'));
+  else if (!updates.length) {
+    if (m.unverified.length) sec.append(el('div', { class: 'gray' }, `새 버전을 확인하지 못한 컨테이너가 ${m.unverified.length}개 있습니다.`));
+    else sec.append(el('div', { class: 'green' }, '업데이트할 컨테이너가 없습니다.'));
+  }
   for (const c of updates) sec.append(appRow(m, c, false));
   if (rest.length) sec.append(detailsBox('apps:' + m.id, updates.length ? `그 외 앱 ${rest.length}개` : `앱 ${rest.length}개 보기`, ...rest.map((c) => appRow(m, c, true))));
   return sec;
@@ -758,10 +890,11 @@ function deviceCard(m) {
     card.append(el('div', { class: 'working' }, icon('clock', 14), `${jobAction(first)} ${queueText(Math.max(0, queuedAll.indexOf(first)), runningCount)}`));
   }
   if (m.os) card.append(osSection(m));
-  else if (m.img) card.append(el('div', { class: 'muted' }, '운영체제 업데이트는 이 화면에서 관리하지 않습니다.'));
+  else if (m.img || m.pkgs) card.append(el('div', { class: 'muted' }, '운영체제 업데이트는 이 화면에서 관리하지 않습니다.'));
+  if (m.pkgs) card.append(pkgSection(m));
   if (m.img) card.append(appSection(m));
   if (m.vulnInfo.length) card.append(vulnSection(m));
-  if (!m.os && !m.img) card.append(el('div', { class: 'muted' }, '이 장비는 화면에서 업데이트할 수 없습니다. 장비 관리 화면에서 직접 업데이트하세요.'));
+  if (!m.os && !m.img && !m.pkgs) card.append(el('div', { class: 'muted' }, '이 장비는 화면에서 업데이트할 수 없습니다. 장비 관리 화면에서 직접 업데이트하세요.'));
   return card;
 }
 
@@ -844,7 +977,7 @@ function describe(action, target, ctx) {
   const slow = devNote ? [{ text: devNote, kind: 'note' }] : [];
   const host = hostName();
   if (action === 'rescan') {
-    return { title: ACTION_NAME.rescan, lines: [{ text: '모든 서버의 업데이트 상태와 컨테이너 이미지를 다시 조회합니다. 서버에 아무것도 설치하지 않습니다.' }] };
+    return { title: ACTION_NAME.rescan, lines: [{ text: `모든 서버의 업데이트 상태와 컨테이너 이미지를 다시 조회합니다. ${host}에 설치된 Homebrew와 macOS 업데이트도 있으면 함께 조회합니다. 아무것도 설치하지 않습니다.` }] };
   }
   if (action === 'os_security') {
     return { title: `${L}: ${ACTION_NAME.os_security}`, lines: [
@@ -856,10 +989,14 @@ function describe(action, target, ctx) {
     const pkgs = list(n.packages);
     const docker = pkgs.filter((p) => DOCKER_PKG.test(p.name ?? ''));
     const pend = dict(n.pending);
-    const counts = pend.security !== null && pend.security !== undefined ? `보안 ${pend.security}개 + 일반 ${pend.other}개` : '패키지 수를 알 수 없음';
+    const counts = `보안 ${countText(pend.security)}, 일반 ${countText(pend.other)}`;
     const lines = [{ text: `${L} 서버에 보류 중인 전체 업데이트를 적용합니다(${counts}). 패키지는 삭제하지 않고 설정 파일은 유지합니다.` }];
+    // 목록이 건수와 맞아야 "들어 있지 않다"고 말할 수 있다. 목록이 잘렸거나 건수를 모르면 있을지도 모른다고 알린다.
+    const total = num(pend.security) !== null && num(pend.other) !== null ? pend.security + pend.other : null;
     if (docker.length) lines.push({ text: `docker와 containerd와 runc 같은 Docker 관련 패키지가 ${docker.length}개 들어 있어 컨테이너가 잠시 멈추거나 다시 시작될 수 있습니다(${docker.map((p) => p.name).join(', ')}).`, kind: 'emph' });
-    else if (pkgs.length) lines.push({ text: 'docker와 containerd와 runc는 이번 목록에 들어 있지 않습니다.' });
+    else if (total !== null && pkgs.length === total) {
+      if (total > 0) lines.push({ text: 'docker와 containerd와 runc는 이번 목록에 들어 있지 않습니다.' });
+    } else lines.push({ text: '전체 목록을 몰라 Docker 관련 패키지가 들어 있는지 알 수 없습니다. 컨테이너가 다시 시작될 수 있습니다.', kind: 'emph' });
     lines.push({ text: PHASED }, ...slow, { text: '적용한 뒤 서비스 상태를 적용 전과 비교해 알립니다. OS 패키지는 자동으로 되돌리지 않습니다.' });
     return { title: `${L}: ${ACTION_NAME.os_all}`, lines };
   }
@@ -914,10 +1051,12 @@ async function ask(action, target, ctx) {
 const POLL_IDLE = 5000;
 const POLL_BUSY = 2000;
 let pollTimer = null;
-// 실행 중인 작업이 있으면 2초마다 없으면 5초마다 상태를 읽는다.
+// 실행 중인 작업이나 서버 점검이 있으면 2초마다 없으면 5초마다 상태를 읽는다.
 function schedule() {
   clearTimeout(pollTimer);
-  const busy = list(dict(st?.jobs).jobs).some((j) => j.status === 'running');
+  const busy = list(dict(st?.jobs).jobs).some((j) => j.status === 'running')
+    || list(st?.requests).some((r) => r.action === 'setup_check')
+    || list(dict(st?.setup).items).some((i) => i?.status === 'queued' || i?.status === 'running');
   pollTimer = setTimeout(load, busy ? POLL_BUSY : POLL_IDLE);
 }
 let warnedUi = false;
@@ -940,6 +1079,7 @@ async function load() {
     warnIfNoUi();
     $('#banner').replaceChildren();
     render();
+    setupRefresh();
   } catch (e) {
     $('#banner').replaceChildren(el('div', { class: 'banner err' }, '상태를 불러오지 못했습니다. 잠시 뒤 다시 시도합니다.'));
   } finally {
@@ -947,7 +1087,271 @@ async function load() {
   }
 }
 
+// 서버 추가 창: 입력, 대기, 결과 세 화면이다. 점검은 patchd가 하고 이 창은 요청을 보내 결과를 읽어 보여 줄 뿐이다.
+// 아래 점검 이름표는 patchd의 SETUP_LABELS와 같게 맞춘다. 모르는 키는 키 이름 그대로 보인다.
+const SETUP_LABELS = {
+  connect: 'SSH 접속', user: '접속 계정', key_passphrase: '키 암호', sudo: '암호 없는 sudo', systemd_run: 'systemd-run', pkg: '패키지 관리자',
+  docker: 'Docker', scan: 'patchd 조회', alias: '접속 별칭', key_file: '읽기 전용 키', version: '장비 버전',
+};
+const SETUP_MARK = { pass: ['✓', 'green'], fail: ['✗', 'red'], skip: ['-', 'gray'], na: ['-', 'gray'] };
+const SETUP_STATE = { queued: '대기 중', running: '점검 중', done: '완료', rejected: '거절됨', expired: '만료됨', failed: '실패' };
+const SETUP_FAILED = ['rejected', 'expired', 'failed'];
+const SETUP_SNIPPETS = [
+  ['ssh_copy_id', '공개 키 등록 명령'], ['authorized_key', 'authorized_keys에 넣을 줄'], ['keygen', '키 만드는 명령'], ['sudoers', 'sudoers 줄'],
+  ['sudoers_install', 'sudoers 넣는 명령'], ['ssh_config', '~/.ssh/config Host 묶음'], ['assets', 'assets.yml 노드'],
+];
+const SETUP_NOT_ADDRESS = '내부 주소나 루프백 주소는 점검할 수 없습니다.';
+let setupWin = null;
+
+function setupItem(id) { return list(dict(st?.setup).items).map(dict).find((i) => i.id === id) ?? null; }
+function emptySetupForm() { return { id: '', ssh: '', port: '', kind: 'server', title: '', patchdKey: false }; }
+// 화면의 칸 값을 patch.py와 같은 규칙으로 검사한다. 문제가 있는 칸마다 이유 하나를 돌려준다.
+function setupErrors(f) {
+  const errs = {};
+  if (!f.id) errs.id = '서버 id를 입력하세요.';
+  else if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(f.id)) errs.id = 'id는 소문자와 숫자와 하이픈만 쓰고 32자 이하여야 합니다.';
+  const parts = f.ssh.split('@');
+  const host = parts[1] ?? '';
+  const ipv4 = /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(host) && host.split('.').every((p) => String(Number(p)) === p) ? host.split('.').map(Number) : null;
+  const labels = host.split('.');
+  const dns = !ipv4 && !/^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(host) && host.length <= 253
+    && labels.every((l) => /^[A-Za-z0-9][A-Za-z0-9-]{0,62}$/.test(l)) && !/^[0-9]+$/.test(labels[labels.length - 1]);
+  if (!f.ssh) errs.ssh = '계정@주소를 입력하세요.';
+  else if (parts.length !== 2 || !/^[a-z_][a-z0-9_.-]{0,31}$/.test(parts[0]) || !((ipv4 && ipv4.every((n) => n <= 255)) || dns)) errs.ssh = '계정@주소 모양으로 쓰세요. 예: deploy@192.0.2.10';
+  else if (f.kind === 'nas' && !ipv4) errs.ssh = 'NAS 버전만 읽을 때는 주소가 IPv4여야 합니다.';
+  else if (ipv4 ? (ipv4[0] === 0 || ipv4[0] === 127 || ipv4[0] >= 224 || (ipv4[0] === 169 && ipv4[1] === 254)) : (host.toLowerCase() === 'localhost' || host.toLowerCase().endsWith('.localhost'))) errs.ssh = SETUP_NOT_ADDRESS;
+  if (f.port !== '' && !(/^[0-9]{1,5}$/.test(f.port) && Number(f.port) >= 1 && Number(f.port) <= 65535)) errs.port = '포트는 1부터 65535 사이의 숫자여야 합니다.';
+  if ([...f.title].length > 40) errs.title = '이름은 40자 이하여야 합니다.';
+  else if (/["\\#<>'`$]/.test(f.title) || /[\p{C}\p{Zl}\p{Zp}\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/u.test(f.title)) errs.title = '이름에 쓸 수 없는 글자가 있습니다.';
+  return errs;
+}
+function setupBody(f) {
+  const nas = f.kind === 'nas';
+  return {
+    action: 'setup_check', target: f.id, ssh: f.ssh, port: f.port === '' ? null : Number(f.port), mode: nas ? 'version_probe' : 'server',
+    key: !nas && f.patchdKey ? 'patchd' : 'alias', kind: f.kind === 'cloud' ? 'cloud' : 'server', title: f.title,
+  };
+}
+function setupFormOf(input) {
+  const i = dict(input);
+  const kind = i.mode === 'version_probe' ? 'nas' : (i.kind === 'cloud' ? 'cloud' : 'server');
+  return { id: textOr(i.target, ''), ssh: textOr(i.ssh, ''), port: Number.isInteger(i.port) ? String(i.port) : '', kind, title: textOr(i.title, ''), patchdKey: kind !== 'nas' && i.key === 'patchd' };
+}
+
+function openSetup() {
+  if (setupWin) return;
+  const onKey = (e) => { if (e.key === 'Escape' && !e.isComposing) closeSetup(); };
+  const head = el('h3', {}, '서버 추가');
+  const body = el('div', {});
+  const back = el('div', { class: 'modal-back' }, el('div', { class: 'modal setup', role: 'dialog', 'aria-modal': 'true' }, head, body));
+  setupWin = { form: emptySetupForm(), screen: 'input', id: null, item: null, back, body, onKey, recent: null, shown: false };
+  document.addEventListener('keydown', onKey);
+  document.body.append(back);
+  setupShow('input');
+}
+function closeSetup() {
+  if (!setupWin) return;
+  document.removeEventListener('keydown', setupWin.onKey);
+  setupWin.back.remove();
+  setupWin = null;
+}
+function setupShow(screen) {
+  const w = setupWin;
+  w.screen = screen;
+  w.body.replaceChildren();
+  if (screen === 'input') setupDrawInput();
+  else if (screen === 'result') setupDrawResult(w.item);
+  else setupRefresh();
+}
+// 상태를 새로 받을 때마다 부른다. 입력 화면은 최근 점검 목록만 고치고 칸은 건드리지 않는다.
+function setupRefresh() {
+  const w = setupWin;
+  if (!w) return;
+  if (w.screen === 'input') { setupDrawRecent(); return; }
+  if (w.screen === 'result') return;
+  const item = setupItem(w.id) ?? w.item;
+  if (item) w.item = item;
+  if (item?.status === 'done') { setupShow('result'); return; }
+  setupDrawWait(item ?? setupLost(w));
+}
+
+function setupDrawRecent() {
+  const w = setupWin;
+  if (!w.recent) return;
+  const items = list(dict(st?.setup).items).map(dict).slice(0, 5);
+  w.recent.replaceChildren();
+  if (!items.length) return;
+  w.recent.append(el('h4', {}, '최근 점검'));
+  for (const it of items) {
+    w.recent.append(el('button', { type: 'button', onclick: () => setupOpenItem(it) },
+      el('span', { class: 'when' }, fmtTime(num(it.created) ?? num(it.requested))), el('b', {}, plain(dict(it.input).target)), el('span', { class: 'st' }, own(SETUP_STATE, it.status) ?? plain(it.status))));
+  }
+}
+function setupOpenItem(it) {
+  const w = setupWin;
+  w.id = it.id;
+  w.item = it;
+  w.form = setupFormOf(it.input);
+  setupShow(it.status === 'done' ? 'result' : 'wait');
+}
+
+function setupDrawInput() {
+  const w = setupWin;
+  const f = w.form;
+  const errBoxes = {};
+  const field = (name, label, input) => {
+    errBoxes[name] = el('div', { class: 'ferr' });
+    return el('div', { class: 'field' }, el('label', {}, label, input), errBoxes[name]);
+  };
+  const showErrors = () => {
+    const errs = setupErrors(f);
+    for (const [name, box] of Object.entries(errBoxes)) box.textContent = (w.shown || f[name] !== '') && errs[name] ? errs[name] : '';
+    return errs;
+  };
+  const text = (name, props) => el('input', { type: 'text', value: f[name], autocomplete: 'off', spellcheck: false, ...props, oninput: (e) => { f[name] = e.target.value.trim(); if (name === 'id') keyText.textContent = keyLabel(); showErrors(); } });
+  const keyLabel = () => `~/.ssh/patchd_${f.id || '<id>'} 키로 접속`;
+  const keyText = el('span', {}, keyLabel());
+  const keyBox = el('input', { type: 'checkbox', checked: f.patchdKey, onchange: (e) => { f.patchdKey = e.target.checked; } });
+  const keyRow = el('label', { class: 'keyopt' }, keyBox, keyText);
+  const sync = () => { keyRow.style.display = f.kind === 'nas' ? 'none' : ''; };
+  const kinds = [['server', '서버'], ['cloud', '클라우드 서버'], ['nas', 'NAS 버전만']].map(([value, label]) =>
+    el('label', {}, el('input', { type: 'radio', name: 'setupKind', value, checked: f.kind === value, onchange: () => { f.kind = value; sync(); showErrors(); } }), label));
+  const msg = el('div', { class: 'ferr' });
+  const send = el('button', { class: 'primary', type: 'button', onclick: () => setupSubmit(showErrors, msg, send) }, '점검 요청');
+  w.recent = el('div', { class: 'recent' });
+  w.body.append(
+    w.recent,
+    el('p', { class: 'muted' }, `${hostName()}${iGa(hostName())} 1분 안에 이 서버에 접속해 점검합니다. 점검은 한 번에 하나씩만 받습니다.`),
+    field('id', '서버 id', text('id', { placeholder: '예: web1', maxLength: 32 })),
+    field('ssh', '계정@주소', text('ssh', { placeholder: '예: deploy@192.0.2.10', maxLength: 300 })),
+    field('port', '포트(비우면 22)', text('port', { placeholder: '22', inputMode: 'numeric', maxLength: 5 })),
+    el('div', { class: 'field' }, el('label', {}, '종류'), el('div', { class: 'kinds' }, ...kinds)),
+    field('title', '이름(선택)', text('title', { placeholder: '예: 웹 서버', maxLength: 80 })),
+    keyRow,
+    msg,
+    el('div', { class: 'actions' }, el('button', { type: 'button', onclick: closeSetup }, '닫기'), send),
+  );
+  sync();
+  showErrors();
+  setupDrawRecent();
+  w.body.querySelector('input[type=text]').focus();
+}
+async function setupSubmit(showErrors, msg, send) {
+  const w = setupWin;
+  w.shown = true;
+  msg.textContent = '';
+  if (Object.keys(showErrors()).length) return;
+  send.disabled = true;
+  try {
+    const r = await fetch('api/request', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(setupBody(w.form)) });
+    const data = await r.json().catch(() => ({}));
+    if (setupWin !== w) return;  // 응답을 기다리는 동안 창을 닫았거나 새로 열었다.
+    if (r.status !== 201) { msg.textContent = textOr(data.error, '요청하지 못했습니다.'); send.disabled = false; return; }
+    w.id = data.id;
+    w.item = null;
+    w.sentAt = Date.now();
+    setupShow('wait');
+    load();
+  } catch (e) {
+    if (setupWin !== w) return;
+    msg.textContent = '서버에 연결하지 못했습니다.';
+    send.disabled = false;
+  }
+}
+
+// 접수한 지 3분이 지났는데 대기 목록에도 setup.json에도 없으면 patchd가 요청을 받지 못한 것이다.
+// 옛 patchd는 setup_check를 모르는 동작으로 보고 jobs.json에 거절 기록만 남긴다.
+const SETUP_LOST_MS = 180000;
+function setupLost(w) {
+  if (!w.sentAt || Date.now() - w.sentAt < SETUP_LOST_MS) return null;
+  if (list(st?.requests).some((r) => r.id === w.id)) return null;
+  const job = list(dict(st?.jobs).jobs).map(dict).find((j) => j.request_id === w.id);
+  return { status: 'failed', error: textOr(job?.result, 'patchd가 요청을 받지 못했습니다. 관리 호스트의 cron과 patchd 판을 확인하세요.') };
+}
+function setupDrawWait(item) {
+  const w = setupWin;
+  const status = item?.status;
+  // 같은 상태면 다시 그리지 않고 글자만 고친다. 2초마다 버튼을 새로 만들면 포커스와 클릭이 사라진다.
+  const waitKey = (status ?? 'pending') + '|' + (item?.error ?? '');
+  if (w.waitKey === waitKey && w.waitText && w.body.contains(w.waitText)) {
+    if (status === 'running') w.waitText.textContent = setupRunningText(item);
+    return;
+  }
+  w.waitKey = waitKey;
+  const nodes = [];
+  if (SETUP_FAILED.includes(status)) {
+    w.waitText = el('div', { class: 'banner err' }, `${SETUP_STATE[status]}: ${textOr(item.error, '점검하지 못했습니다.')}`);
+    nodes.push(w.waitText);
+    nodes.push(el('div', { class: 'actions' }, el('button', { type: 'button', onclick: () => setupShow('input') }, '다시 입력'), el('button', { type: 'button', onclick: closeSetup }, '닫기')));
+  } else {
+    w.waitText = el('p', {}, status === 'running' ? setupRunningText(item) : '대기 중입니다(1분 안에 시작합니다)');
+    nodes.push(w.waitText);
+    nodes.push(el('p', { class: 'muted' }, '이 창을 닫아도 점검은 계속되고 최근 점검에서 다시 열 수 있습니다.'));
+    nodes.push(el('div', { class: 'actions' }, el('button', { type: 'button', onclick: closeSetup }, '닫기')));
+  }
+  w.body.replaceChildren(...nodes);
+}
+
+function setupRunningText(item) {
+  const started = num(item?.started);
+  return `점검 중입니다(최대 10분, 경과 ${started === null ? 0 : Math.max(0, Math.floor(st.now - started))}초)`;
+}
+function setupSelect(node) {
+  const range = document.createRange();
+  range.selectNodeContents(node);
+  const sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+async function setupCopy(pre, note, value) {
+  try {
+    await navigator.clipboard.writeText(value);
+    note.textContent = '복사했습니다';
+  } catch (e) {
+    setupSelect(pre);
+    note.textContent = '직접 복사하세요';
+  }
+}
+function setupDrawResult(item) {
+  const w = setupWin;
+  const r = item?.result;
+  const actions = el('div', { class: 'actions' },
+    el('button', { type: 'button', onclick: () => setupShow('input') }, item ? '다시 점검' : '다시 입력'), el('button', { type: 'button', onclick: closeSetup }, '닫기'));
+  if (r === null || typeof r !== 'object' || Array.isArray(r) || !Array.isArray(r.checks)) {
+    w.body.replaceChildren(el('div', { class: 'banner err' }, '결과를 읽지 못했습니다.'), actions);
+    return;
+  }
+  const kids = [el('div', { class: 'banner ' + (r.ok === true ? 'ok' : 'err') }, r.ok === true ? '모두 통과' : '고칠 것이 있습니다')];
+  const rows = r.checks.map(dict).map((c) => {
+    const key = typeof c.key === 'string' ? c.key : String(c.key);
+    const mark = own(SETUP_MARK, c.status) ?? [plain(c.status), 'gray'];
+    return el('tr', {}, el('td', {}, own(SETUP_LABELS, key) ?? key), el('td', { class: 'mark ' + mark[1] }, mark[0]), el('td', {}, textOr(c.detail, '')));
+  });
+  kids.push(el('div', { class: 'scroll' }, el('table', {}, el('tbody', {}, ...rows))));
+  for (const text of list(r.warnings)) kids.push(el('div', { class: 'warn' }, String(text)));
+  const advice = list(r.advice).map(dict).filter((a) => list(a.lines).length);
+  if (advice.length) {
+    kids.push(el('h4', {}, '고칠 것'));
+    for (const a of advice) {
+      const key = typeof a.check === 'string' ? a.check : String(a.check);
+      kids.push(el('div', {}, el('b', {}, own(SETUP_LABELS, key) ?? key), el('ul', { class: 'advice' }, ...list(a.lines).map((line) => el('li', {}, String(line))))));
+    }
+  }
+  const snippets = dict(r.snippets);
+  for (const [key, title] of SETUP_SNIPPETS) {
+    const value = snippets[key];
+    if (typeof value !== 'string' || !value.trim()) continue;
+    const pre = el('pre', {}, value);
+    const note = el('span', { class: 'muted' });
+    kids.push(el('h4', {}, title), pre, el('div', { class: 'copyrow' }, el('button', { type: 'button', onclick: () => setupCopy(pre, note, value) }, '복사'), note));
+  }
+  if (typeof r.existing === 'string' && r.existing) kids.push(el('p', { class: 'muted' }, `config/assets.yml의 같은 id 노드: ${r.existing}`));
+  kids.push(el('p', {}, r.ok === true ? '위 노드를 config/assets.yml의 nodes에 넣고 install-cron.sh --sync를 실행하세요.' : '안내대로 고친 뒤 다시 점검하세요.'));
+  w.body.replaceChildren(...kids, actions);
+}
+
 $('#rescan').onclick = () => ask('rescan', 'all', {});
+$('#addServer').onclick = openSetup;
 load();
 </script>
 </body>

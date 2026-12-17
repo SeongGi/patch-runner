@@ -8,6 +8,7 @@ import io
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -60,6 +61,11 @@ SCAN_DNF = "@@BEGIN os\ndnf\n@@END\n"
 HEALTH_A = "boot_id=aaa\nfail2ban=active\nnginx=absent\ndocker=3\ngeo=yes\nsshd=ok\n"
 HEALTH_B = "boot_id=aaa\nfail2ban=active\nnginx=absent\ndocker=2\ngeo=yes\nsshd=ok\n"
 POLL_OK = "0\n@@UNIT\nActiveState=inactive\n"
+BREW = "/opt/homebrew/bin/brew"
+BREW_ARGV = ["/usr/bin/env", "HOMEBREW_AUTO_UPDATE_SECS=3600", "HOMEBREW_NO_ENV_HINTS=1", BREW, "outdated", "--json=v2"]
+LIST_AT = T0 - 3600  # 가짜 Homebrew 목록 파일의 수정 시각이다. 시험은 실제 홈 폴더를 읽지 않는다.
+BREW_NONE = '{"formulae": [], "casks": []}'
+MACOS_NONE = "Software Update Tool\n\nFinding available software\nNo new software available.\n"
 
 
 class Clock:
@@ -80,6 +86,7 @@ class Base(unittest.TestCase):
         self.clock = Clock()
         self.sent = []
         self.counter = 0
+        self.packages_calls = []
         self.write("patch.json", {"generated_at": T0, "nodes": {"edge": {"os": "apt"}, "web1": {"os": "dnf"}}})
         self.write("images.json", {"generated_at": T0, "nodes": {"mgmt": {"scan_ok": True, "containers": []},
                                                                    "web2": {"scan_ok": True, "containers": []}}})
@@ -94,8 +101,18 @@ class Base(unittest.TestCase):
         self.counter += 1
         return "%012x" % self.counter
 
+    def fake_packages(self, argv, timeout):
+        """진짜 brew와 softwareupdate를 실행하지 않는다. 다른 명령이 오면 시험이 실패한다."""
+        self.packages_calls.append((list(argv), timeout))
+        if argv == BREW_ARGV:
+            return 0, BREW_NONE, ""
+        if argv == ["/usr/sbin/softwareupdate", "-l"]:
+            return 0, "", MACOS_NONE
+        self.fail("예상하지 못한 패키지 명령 %r" % (argv,))
+
     def env(self, **kw):
-        base = dict(now=self.clock.now, sleep=self.clock.sleep,
+        base = dict(now=self.clock.now, packages_runner=self.fake_packages, packages_platform="darwin",
+                    brew_finder=lambda: BREW, brew_list_time=lambda: LIST_AT, sleep=self.clock.sleep,
                     send=lambda text, creds, buttons=None: self.sent.append(text),
                     creds_loader=lambda: ("1:a", "2"), alias_of=lambda i, t: t, runner=lambda alias: SCAN_APT,
                     images_runner=lambda node, alias: "@@BEGIN docker\nabsent\n@@END\n",
@@ -471,6 +488,316 @@ class QueueTest(Base):
         self.assertEqual(cm.exception.code, 0)
 
 
+BREW_JSON = json.dumps({
+    "formulae": [
+        {"name": "node", "installed_versions": ["22.1.0"], "current_version": "22.2.0", "pinned": False},
+        {"name": "zlib", "installed_versions": ["1.3", "1.2"], "current_version": "1.3.1", "pinned": False},
+        {"name": "tap/sub/pkg", "installed_versions": ["1.0"], "current_version": "1.1", "pinned": False},
+        {"name": "held", "installed_versions": ["1"], "current_version": "2", "pinned": True},
+        {"name": "evil;reboot", "installed_versions": ["1"], "current_version": "2", "pinned": False},
+        {"name": "bad$(id)", "installed_versions": ["1"], "current_version": "2", "pinned": False},
+        {"name": "a b", "installed_versions": ["1"], "current_version": "2", "pinned": False},
+        {"name": "okname", "installed_versions": ["1"], "current_version": "2;x", "pinned": False},
+        "문자열 항목",
+    ],
+    "casks": [
+        {"name": "visual-studio-code", "installed_versions": ["1.95.0,abc123"], "current_version": "1.96.0,def456"},
+        {"name": "old-cask", "installed_versions": "1.0", "current_version": "2.0"},
+    ],
+})
+SOFTWAREUPDATE_OUT = (
+    "Software Update Tool\n\nFinding available software\n"
+    "Software Update found the following new or updated software:\n"
+    "* Label: macOS Sequoia 15.3-24D60\n\tTitle: macOS Sequoia 15.3, Version: 15.3, Size: 3000000KiB, Recommended: YES, Action: restart, \n"
+    "* Label: Command Line Tools for Xcode-16.2\n\tTitle: Command Line Tools for Xcode, Version: 16.2, Size: 700000KiB, Recommended: YES,\n")
+
+
+class InstalledPackagesTest(Base):
+    """관리 호스트(macOS)에 설치된 패키지 조회. 진짜 brew와 softwareupdate는 실행하지 않는다."""
+
+    def run_cmd(self, brew=(0, BREW_JSON, ""), macos=(0, "", MACOS_NONE), platform="darwin", finder=lambda: BREW,
+                progress=None, local="mgmt", list_time=lambda: LIST_AT):
+        calls = []
+
+        def runner(argv, timeout):
+            calls.append((list(argv), timeout))
+            if BREW in argv:
+                return brew
+            if argv[0] == "/usr/sbin/softwareupdate":
+                return macos
+            self.fail("예상하지 못한 명령 %r" % (argv,))
+        out = io.StringIO()
+        with mock.patch.dict(patchd.SETTINGS, {"local_node": local}), contextlib.redirect_stdout(out):
+            rc = patchd.cmd_packages(self.sd, runner, platform, finder, progress, self.clock.now, list_time)
+        self.calls = calls
+        self.stdout = out.getvalue()
+        return rc
+
+    def node(self):
+        return json.loads((self.sd / "packages.json").read_text(encoding="utf-8"))["nodes"]["mgmt"]
+
+    def test_brew_formulae_casks_and_filters(self):
+        self.assertEqual(self.run_cmd(), 0)
+        n = self.node()
+        self.assertEqual(self.calls, [(BREW_ARGV, 300), (["/usr/sbin/softwareupdate", "-l"], 180)])
+        self.assertEqual(set(n), {"scanned_at", "sources", "items"})
+        self.assertEqual(n["scanned_at"], T0)
+        # pinned(held)는 세지 않는다. 센 10개 가운데 이름이나 버전이 규칙에 어긋난 5개는 센 뒤에 버린다.
+        self.assertEqual(n["sources"]["brew"], {"ok": True, "error": "", "count": 10, "dropped": 5})
+        self.assertEqual(n["sources"]["macos"], {"ok": True, "error": "", "count": 0, "dropped": 0})
+        self.assertEqual([(i["source"], i["name"], i["from"], i["to"]) for i in n["items"]], [
+            ("brew", "node", "22.1.0", "22.2.0"), ("brew", "tap/sub/pkg", "1.0", "1.1"), ("brew", "zlib", "1.2", "1.3.1"),
+            ("cask", "old-cask", "1.0", "2.0"), ("cask", "visual-studio-code", "1.95.0,abc123", "1.96.0,def456")])
+        top = json.loads((self.sd / "packages.json").read_text(encoding="utf-8"))
+        self.assertEqual(top["generated_at"], T0)
+
+    def test_shell_metacharacters_never_reach_the_file(self):
+        self.run_cmd()
+        text = (self.sd / "packages.json").read_text(encoding="utf-8")
+        for bad in (";", "$(", "reboot", "evil", "a b"):
+            self.assertNotIn(bad, text)
+
+    def test_text_before_json_is_skipped(self):
+        out = "==> Auto-updated Homebrew!\nUpdated 2 taps.\n" + BREW_JSON
+        self.assertEqual(self.run_cmd(brew=(0, out, "Warning: something")), 0)
+        self.assertEqual(self.node()["sources"]["brew"]["count"], 10)
+
+    def test_brew_zero_outdated_is_zero(self):
+        self.assertEqual(self.run_cmd(brew=(0, BREW_NONE, "")), 0)
+        self.assertEqual(self.node()["sources"]["brew"], {"ok": True, "error": "", "count": 0, "dropped": 0})
+        self.assertEqual(self.node()["items"], [])
+
+    def test_brew_failures_are_unknown_not_zero(self):
+        for brew in ((1, "", "Error: boom"), (124, "", ""), (127, "", ""), (0, "", ""), (0, "not json", ""),
+                     (0, "{}", ""), (0, '{"formulae": [], "casks": "x"}', ""), (0, '{"formulae": []}', "")):
+            with self.subTest(brew=brew):
+                self.assertEqual(self.run_cmd(brew=brew), 1)
+                src = self.node()["sources"]["brew"]
+                self.assertFalse(src["ok"])
+                self.assertIsNone(src["count"])
+                self.assertTrue(src["error"])
+                self.assertEqual(self.node()["sources"]["macos"]["ok"], True)  # 다른 출처는 영향이 없다.
+
+    def test_brew_failure_keeps_macos_items(self):
+        self.assertEqual(self.run_cmd(brew=(1, "", "x"), macos=(0, SOFTWAREUPDATE_OUT, "")), 1)
+        n = self.node()
+        self.assertEqual([i["name"] for i in n["items"]], ["macOS Sequoia 15.3", "Command Line Tools for Xcode"])
+        self.assertEqual(n["sources"]["macos"], {"ok": True, "error": "", "count": 2, "dropped": 0})
+
+    def test_without_brew_the_source_is_absent(self):
+        self.assertEqual(self.run_cmd(finder=lambda: None), 0)
+        self.assertEqual(self.node()["sources"], {"macos": {"ok": True, "error": "", "count": 0, "dropped": 0}})
+        self.assertEqual([c[0] for c in self.calls], [["/usr/sbin/softwareupdate", "-l"]])
+
+    def test_macos_items(self):
+        self.assertEqual(self.run_cmd(brew=(0, BREW_NONE, ""), macos=(0, SOFTWAREUPDATE_OUT, "")), 0)
+        n = self.node()
+        self.assertEqual(n["items"], [
+            {"source": "macos", "name": "macOS Sequoia 15.3", "from": "", "to": "15.3"},
+            {"source": "macos", "name": "Command Line Tools for Xcode", "from": "", "to": "16.2"}])
+
+    def test_macos_label_without_title_is_dropped_but_counted(self):
+        out = SOFTWAREUPDATE_OUT + "* Label: Something-1.0\n"
+        self.run_cmd(brew=(0, BREW_NONE, ""), macos=(0, out, ""))
+        self.assertEqual(self.node()["sources"]["macos"], {"ok": True, "error": "", "count": 3, "dropped": 1})
+
+    def test_macos_title_is_cleaned_and_cut(self):
+        out = "* Label: x\n\tTitle: " + "가" * 100 + "\x1b[31m, Version: 1.0, Size: 1KiB\n"
+        self.run_cmd(brew=(0, BREW_NONE, ""), macos=(0, out, ""))
+        name = self.node()["items"][0]["name"]
+        self.assertEqual(len(name), patchd.MACOS_TITLE_MAX)
+        self.assertNotIn("\x1b", name)
+
+    def test_macos_no_update_phrases(self):
+        for phrase in ("No new software available.", "No updates are available."):
+            for where in (0, 1):
+                with self.subTest(phrase=phrase, where=where):
+                    macos = (0, phrase, "") if where == 0 else (0, "", phrase)
+                    self.assertEqual(self.run_cmd(macos=macos), 0)
+                    self.assertEqual(self.node()["sources"]["macos"], {"ok": True, "error": "", "count": 0, "dropped": 0})
+
+    def test_macos_output_without_phrase_or_items_is_failure(self):
+        for macos in ((0, "", ""), (0, "Software Update Tool\n\nFinding available software\n", ""), (0, "무슨 말", "x"),
+                      (1, "", MACOS_NONE), (1, SOFTWAREUPDATE_OUT, ""), (124, "", ""), (127, "", "")):
+            with self.subTest(macos=macos):
+                self.assertEqual(self.run_cmd(macos=macos), 1)
+                src = self.node()["sources"]["macos"]
+                self.assertFalse(src["ok"])
+                self.assertIsNone(src["count"])
+                self.assertEqual(self.node()["sources"]["brew"]["ok"], True)
+
+    def test_error_text_never_contains_stderr(self):
+        secret = "SECRET-TOKEN /srv/someone/path"
+        self.run_cmd(brew=(1, "", secret), macos=(2, "", secret))
+        text = (self.sd / "packages.json").read_text(encoding="utf-8")
+        self.assertNotIn("SECRET", text)
+        self.assertNotIn("someone", text)
+        self.assertEqual(self.node()["sources"]["brew"]["error"], "brew 종료 코드 1")
+        self.assertEqual(self.node()["sources"]["macos"]["error"], "softwareupdate 종료 코드 2")
+
+    def test_stderr_last_line_goes_to_log_even_on_success(self):
+        self.run_cmd(brew=(0, BREW_NONE, "Warning: first\nWarning: last line\n"))
+        self.assertIn("[packages] brew: stderr 끝 줄: Warning: last line", self.stdout)
+
+    def test_not_macos_or_no_local_node_does_not_touch_the_file(self):
+        (self.sd / "packages.json").write_text('{"keep": 1}', encoding="utf-8")
+        for platform, local in (("linux", "mgmt"), ("win32", "mgmt"), ("darwin", None)):
+            with self.subTest(platform=platform, local=local):
+                self.assertEqual(self.run_cmd(platform=platform, local=local), 0)
+                self.assertEqual(self.calls, [])
+                self.assertEqual((self.sd / "packages.json").read_text(encoding="utf-8"), '{"keep": 1}')
+        (self.sd / "packages.json").unlink()
+        self.run_cmd(platform="linux")
+        self.assertFalse((self.sd / "packages.json").exists())
+
+    def test_stale_or_unknown_list_time_makes_brew_count_unknown(self):
+        cases = [(T0 - 36 * 3600 - 1, "Homebrew 목록이 오래돼 건수를 알 수 없습니다"),
+                 (T0 - 400 * 3600, "Homebrew 목록이 오래돼 건수를 알 수 없습니다"),
+                 (None, "Homebrew 목록의 시각을 알 수 없습니다")]
+        for listed, error in cases:
+            with self.subTest(listed=listed):
+                self.assertEqual(self.run_cmd(brew=(0, BREW_JSON, ""), list_time=lambda listed=listed: listed), 1)
+                n = self.node()
+                self.assertEqual(n["sources"]["brew"], {"ok": False, "error": error, "count": None, "dropped": 0})
+                self.assertEqual([i["source"] for i in n["items"]], [])  # 낡은 목록의 항목은 넣지 않는다.
+                self.assertTrue(n["sources"]["macos"]["ok"])
+
+    def test_stale_list_with_zero_outdated_is_not_zero(self):
+        self.assertEqual(self.run_cmd(brew=(0, BREW_NONE, ""), list_time=lambda: T0 - 72 * 3600), 1)
+        self.assertIsNone(self.node()["sources"]["brew"]["count"])
+
+    def test_list_time_exactly_36_hours_old_is_fresh(self):
+        self.assertEqual(self.run_cmd(brew=(0, BREW_NONE, ""), list_time=lambda: T0 - 36 * 3600), 0)
+        self.assertEqual(self.node()["sources"]["brew"]["count"], 0)
+
+    def test_list_time_is_not_read_when_brew_failed(self):
+        def boom():
+            raise AssertionError("brew가 실패했으면 목록 시각은 읽지 않는다")
+        self.assertEqual(self.run_cmd(brew=(1, "", ""), list_time=boom), 1)
+        self.assertEqual(self.node()["sources"]["brew"]["error"], "brew 종료 코드 1")
+
+    def test_brew_list_mtime_reads_newest_internal_file_then_formula(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            api = home / "Library" / "Caches" / "Homebrew" / "api"
+            (api / "internal").mkdir(parents=True)
+            self.assertIsNone(patchd.brew_list_mtime({}, str(home)))
+            (api / "formula.jws.json").write_text("{}")
+            os.utime(api / "formula.jws.json", (T0 - 500, T0 - 500))
+            self.assertEqual(patchd.brew_list_mtime({}, str(home)), T0 - 500)
+            for name, at in (("packages.aaa.jws.json", T0 - 300), ("packages.bbb.jws.json", T0 - 100), ("other.json", T0)):
+                (api / "internal" / name).write_text("{}")
+                os.utime(api / "internal" / name, (at, at))
+            self.assertEqual(patchd.brew_list_mtime({}, str(home)), T0 - 100)  # internal이 있으면 formula는 보지 않는다.
+
+    def test_brew_list_mtime_honors_homebrew_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "cache"
+            (cache / "api").mkdir(parents=True)
+            (cache / "api" / "formula.jws.json").write_text("{}")
+            os.utime(cache / "api" / "formula.jws.json", (T0 - 42, T0 - 42))
+            self.assertEqual(patchd.brew_list_mtime({"HOMEBREW_CACHE": str(cache)}, str(Path(tmp) / "nohome")), T0 - 42)
+
+    def test_brew_runs_with_env_wrapper(self):
+        self.run_cmd()
+        argv = self.calls[0][0]
+        self.assertEqual(argv[:3], ["/usr/bin/env", "HOMEBREW_AUTO_UPDATE_SECS=3600", "HOMEBREW_NO_ENV_HINTS=1"])
+        self.assertEqual(argv[3:], [BREW, "outdated", "--json=v2"])
+        self.assertEqual(patchd.BREW_LIST_MAX_AGE, 36 * 3600)
+
+    def test_names_and_versions_ending_in_newline_are_dropped(self):
+        for name, old, new in (("node\n", "1.0", "1.1"), ("node", "1.0\n", "1.1"), ("node", "1.0", "1.1\n")):
+            with self.subTest(name=name, old=old, new=new):
+                self.assertIsNone(patchd._pkg_item("brew", name, old, new))
+        self.assertIsNotNone(patchd._pkg_item("brew", "node", "1.0", "1.1"))
+        out = json.dumps({"formulae": [{"name": "zlib\n", "installed_versions": ["1.0"], "current_version": "1.1"},
+                                       {"name": "ok", "installed_versions": ["1.0"], "current_version": "1.1"}],
+                          "casks": []})
+        items, count, dropped = patchd.parse_brew_outdated(out)
+        self.assertEqual((count, dropped, [i["name"] for i in items]), (2, 1, ["ok"]))
+        self.assertIsNone(patchd.PKG_VERSION_RE.fullmatch("15.3\n"))
+
+    def test_progress_is_reported_between_the_two_commands(self):
+        texts = []
+        self.run_cmd(progress=texts.append)
+        self.assertEqual(texts, ["macOS 업데이트를 조회하는 중"])
+
+    def test_default_runner_wraps_failures(self):
+        self.assertEqual(patchd.run_packages_cmd(["/nonexistent/definitely-not-here"], 5), (127, "", ""))
+        with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("x", 1)):
+            self.assertEqual(patchd.run_packages_cmd(["x"], 1), (124, "", ""))
+
+    def test_find_brew(self):
+        self.assertEqual(patchd.find_brew(("/a", "/b"), lambda p: p == "/b"), "/b")
+        self.assertIsNone(patchd.find_brew(("/a", "/b"), lambda p: False))
+        self.assertEqual(patchd.BREW_PATHS, ("/opt/homebrew/bin/brew", "/usr/local/bin/brew"))
+
+    def test_rescan_runs_packages_after_images_and_reports_failure_as_warning(self):
+        job = self.queue("rescan", "all")
+        calls = self.run_progress(job, self.env())
+        self.assertEqual(self.jobs()[0]["status"], "done")
+        self.assertEqual([c[0] for c in self.packages_calls], [BREW_ARGV, ["/usr/sbin/softwareupdate", "-l"]])
+        self.assertIn("nodes", json.loads((self.sd / "packages.json").read_text()))
+        details = [str(f["step_detail"]) for f in calls]
+        self.assertTrue(any(d.startswith("서버 조회 중: edge") for d in details))
+        self.assertTrue(any(d.startswith("컨테이너 조회 중: mgmt") for d in details))
+        self.assertIn("macOS 업데이트를 조회하는 중", details)
+
+        def failing(argv, timeout):
+            return (1, "", "x") if BREW in argv else (0, "", MACOS_NONE)
+        job = self.queue("rescan", "all")
+        self.run_progress(job, self.env(packages_runner=failing))
+        j = self.jobs()[0]
+        self.assertEqual(j["status"], "warning")
+        self.assertIn("설치 패키지", j["result"])
+
+    def test_rescan_survives_an_exception_in_packages(self):
+        def boom(argv, timeout):
+            raise RuntimeError("stderr 원문 SECRET")
+        job = self.queue("rescan", "all")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.run_progress(job, self.env(packages_runner=boom))
+        j = self.jobs()[0]
+        self.assertEqual(j["status"], "warning")
+        self.assertNotIn("SECRET", json.dumps(j, ensure_ascii=False))
+        self.assertTrue((self.sd / "patch.json").exists() and (self.sd / "images.json").exists())
+
+    def test_rescan_estimate_and_steps(self):
+        self.assertEqual(patchd.estimate_seconds(self.sd, {"action": "rescan"}), 1800)
+        self.assertEqual([k for k, _ in patchd.STEPS["rescan"]], ["scan", "images", "packages"])
+        self.assertEqual(dict(patchd.STEPS["rescan"])["packages"], "설치 패키지 조회")
+        self.assertEqual(dict(patchd.STEPS["rescan"])["images"], "컨테이너 조회")
+
+    def test_env_defaults_and_unknown_argument(self):
+        env = patchd.Env()
+        self.assertIs(env.packages_runner, patchd.run_packages_cmd)
+        self.assertIs(env.brew_finder, patchd.find_brew)
+        self.assertIsNone(env.packages_platform)
+
+    def test_main_has_packages_subcommand_and_run_calls_it(self):
+        with self.assertRaises(SystemExit) as cm, contextlib.redirect_stdout(io.StringIO()):
+            patchd.main(["packages", "--help"])
+        self.assertEqual(cm.exception.code, 0)
+        order = []
+        names = ("cmd_scan", "cmd_kev", "cmd_images", "cmd_packages", "cmd_notify")
+        patches = [mock.patch.object(patchd, n, side_effect=lambda *a, _n=n, **k: order.append(_n) or 0) for n in names]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(patchd, "apply_settings"):
+            self.assertEqual(patchd.main(["--state-dir", str(self.sd), "run"]), 0)
+            self.assertEqual(patchd.main(["--state-dir", str(self.sd), "packages"]), 0)
+        self.assertEqual(order, list(names) + ["cmd_packages"])
+
+    def test_cmd_scan_and_images_report_each_server(self):
+        seen = []
+        with contextlib.redirect_stdout(io.StringIO()):
+            patchd.cmd_scan(self.sd, ASSETS, lambda alias: SCAN_APT, lambda i, t: t, lambda: T0, progress=seen.append)
+            patchd.cmd_images(self.sd, ASSETS, lambda node, alias: "@@BEGIN docker\nabsent\n@@END\n", lambda i, t: t,
+                              lambda m, u, h: (200, {}, b""), lambda: T0, progress=seen.append)
+        self.assertEqual(seen, ["edge", "web1", "web2", "mgmt", "edge", "web1", "web2"])
+
+
 class FakeRemote:
     """패키지 적용에 쓰는 원격 서버를 흉내 낸다."""
 
@@ -488,7 +815,7 @@ class FakeRemote:
             return self.healths.pop(0) if len(self.healths) > 1 else self.healths[0]
         if "@@UNIT" in cmd:
             return self.poll_seq.pop(0) if self.poll_seq else self.poll
-        if cmd.startswith("sudo -n tail"):
+        if cmd.startswith("sudo -n grep -avE") and "| tail -n" in cmd:
             return self.tail
         return ""
 
@@ -629,6 +956,92 @@ class PackagesTest(Base):
         self.assertIn("ERROR", result)
         (status, _), _ = self.act(FakeRemote(tail=tail), action="os_all")  # 전체 적용은 apt-get이라 이 판정을 쓰지 않는다.
         self.assertEqual(status, "done")
+
+    NOISY = ("== start Mon\n"
+             "(Reading database ... 5%\n(Reading database ... 35%\n(Reading database ... 100%\n"
+             "(Reading database ... 123456 files and directories currently installed.)\n"
+             "Get:1 http://archive.example.com/ubuntu jammy InRelease [270 kB]\n"
+             "Hit:2 http://archive.example.com/ubuntu jammy-updates InRelease\n"
+             "Ign:3 http://archive.example.com/ubuntu jammy-backports InRelease\n"
+             "Setting up openssl (3.0.2-0ubuntu1.18) ...\n"
+             "2 packages have been installed but needrestart is suspended\n"
+             "== end rc=0\n")
+
+    def test_final_log_read_filters_noise_before_tail(self):
+        remote = FakeRemote(tail=self.NOISY)
+        (status, _), notes = self.act(remote)
+        self.assertEqual(status, "done")
+        cmd = next(c[1] for c in remote.calls if "| tail -n" in c[1] and "@@UNIT" not in c[1])
+        self.assertTrue(cmd.startswith("sudo -n grep -avE "))
+        self.assertLess(cmd.index("grep -avE"), cmd.index("| tail -n %d" % patchd.LOG_LINES))
+        self.assertIn(JOB + ".log", cmd)
+        shown = [n for n in notes if not n.startswith("원격 단위")]
+        self.assertFalse(any("Reading database" in n or n.startswith(("Get:", "Hit:", "Ign:")) for n in shown))
+        self.assertFalse(any("needrestart is suspended" in n for n in shown))
+        self.assertEqual(shown, ["== start Mon", "Setting up openssl (3.0.2-0ubuntu1.18) ...", "== end rc=0"])
+
+    def test_error_verdict_survives_the_filter(self):
+        tail = self.NOISY.replace("== end rc=0", "2026-11-30 00:00:00,000 ERROR Installing the upgrades failed!\n== end rc=0")
+        (status, result), notes = self.act(FakeRemote(tail=tail))
+        self.assertEqual(status, "failed")
+        self.assertIn("ERROR", result)
+        self.assertTrue(any(" ERROR " in n for n in notes))
+
+    def test_empty_log_result_leaves_a_notice(self):
+        for tail in ("", "(Reading database ... 5%\nGet:1 x\n"):
+            with self.subTest(tail=tail):
+                (status, _), notes = self.act(FakeRemote(tail=tail))
+                self.assertIn("원격 로그를 읽지 못했습니다", notes)
+        (_, _), notes = self.act(FakeRemote(tail="한 줄\n"))
+        self.assertNotIn("원격 로그를 읽지 못했습니다", notes)
+
+    def test_noise_pattern_matches_both_grep_and_python(self):
+        keep = ["== end rc=0", "== start Mon", "Setting up x (1) ...", "2026 ERROR boom", "Reading database (not at start)",
+                "Getting:1", "Hits: 3", "  Get:1 indented", "Unpacking x"]
+        drop = ["(Reading database ... 35%", "(Reading database ... 123 files", "Get:12 http://x InRelease", "Hit:1 http://x",
+                "Ign:4 http://x", "3 packages have been installed but needrestart is suspended",
+                "(Reading database ... 5%\r(Reading database ... 10%"]
+        text = "\n".join(keep + drop) + "\n"
+        self.assertEqual(patchd.quiet_lines(text), keep)
+        grep = shutil.which("grep")
+        if grep:
+            out = subprocess.run([grep, "-avE", patchd.LOG_NOISE], input=text, capture_output=True, text=True).stdout
+            self.assertEqual(out.splitlines(), keep)
+
+    def test_grep_a_keeps_error_and_end_lines_in_a_file_with_nul_and_bad_utf8(self):
+        grep = shutil.which("grep")
+        if not grep:
+            self.skipTest("grep이 없다")
+        raw = (b"(Reading database ... 5%\nGet:1 http://x InRelease\n"
+               b"2026-11-30 00:00:00,000 ERROR Installing the upgrades failed!\x00\xff\xfe\n"
+               b"Setting up \xc3\x28 broken ...\n== end rc=0\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "job.log"
+            f.write_bytes(raw)
+            out = subprocess.run([grep, "-avE", patchd.LOG_NOISE, str(f)], capture_output=True).stdout
+        lines = out.decode("utf-8", errors="replace").splitlines()
+        self.assertTrue(any(" ERROR Installing the upgrades failed!" in l for l in lines))
+        self.assertEqual(lines[-1], "== end rc=0")
+        self.assertFalse(any(l.startswith(("(Reading database", "Get:")) for l in lines))
+        self.assertIn("-avE", patchd.poll_command(JOB))
+
+    def test_ssh_run_decodes_bad_bytes_with_replacement(self):
+        done = subprocess.CompletedProcess([], 0, stdout="x", stderr="")
+        with mock.patch.object(patchd.subprocess, "run", return_value=done) as run:
+            patchd.ssh_run("web1", "true")
+        self.assertEqual(run.call_args.kwargs.get("errors"), "replace")
+
+    def test_poll_command_filters_tail_only(self):
+        cmd = patchd.poll_command(JOB)
+        self.assertIn("sudo -n grep -avE %s " % shlex.quote(patchd.LOG_NOISE), cmd)
+        self.assertEqual(cmd.count("grep -avE"), 1)
+        self.assertIn("| tail -n %d; " % patchd.REMOTE_TAIL_LINES, cmd)
+        # 건수를 세는 읽기는 걸러지지 않은 원본을 본다.
+        self.assertIn("grep -c '^Setting up '", cmd)
+
+    def test_parse_poll_drops_noise_from_tail(self):
+        text = "\n@@UNIT\nActiveState=active\n@@TAIL\n(Reading database ... 35%\nGet:1 http://x\nSetting up a\n== end rc=0\n@@SETUP\n1\n"
+        self.assertEqual(patchd.parse_poll(text)["tail"], ["Setting up a", "== end rc=0"])
 
     def test_security_script_checks_unattended_upgrades_log(self):
         body = patchd.build_apply_script("apt", "security", JOB)
@@ -1396,11 +1809,18 @@ class ProgressTest(Base):
         self.assertEqual(self.jobs()[0]["status"], "done")
         self.assertIn("다시 접속 시도", " ".join(str(f["step_detail"]) for f in calls))
 
+    def test_act_packages_leaves_a_heartbeat_before_the_pre_scan(self):
+        job = self.queue("os_security", "web1")
+        calls = self.run_progress(job, self.env(ssh=FakeRemote()))
+        details = [str(f["step_detail"]) for f in calls]
+        first = next(i for i, d in enumerate(details) if "보류 업데이트를 조회하는 중" in d)
+        self.assertLess(first, next(i for i, d in enumerate(details) if "패키지 설치를 시작" in d))
+
     def test_rescan_steps(self):
         job = self.queue("rescan", "all")
         calls = self.run_progress(job, self.env())
-        self.assertEqual(self.actives(calls), ["scan", "images"])
-        self.assertEqual(self.step_states(), [("scan", "done"), ("images", "done")])
+        self.assertEqual(self.actives(calls), ["scan", "images", "packages"])
+        self.assertEqual(self.step_states(), [("scan", "done"), ("images", "done"), ("packages", "done")])
 
     def test_rejected_early_leaves_later_steps_pending(self):
         remote = FakeRemote(units="secdash-patch-aaaaaaaaaaaa.service loaded active running x\n")
@@ -1442,7 +1862,7 @@ class ProgressTest(Base):
         note.step("scan")
         note.step("images")
         note.step("nope")
-        self.assertEqual([st["state"] for st in note.steps], ["done", "active"])
+        self.assertEqual([st["state"] for st in note.steps], ["done", "active", "pending"])
         note.fail_step()
         self.assertEqual(note.steps[1]["state"], "failed")
         note.skip("scan")  # pending이 아니면 바꾸지 않는다.

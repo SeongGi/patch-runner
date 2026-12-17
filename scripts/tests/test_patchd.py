@@ -6,6 +6,8 @@ import contextlib
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -138,20 +140,359 @@ class RemoteParseTest(unittest.TestCase):
             "@@BEGIN needs_restarting", "rc=1",
             "@@BEGIN rpm_log", "2024-01-01T00:00:00+0000 SUBDEBUG Upgrade: openssl-3.0.7",
             "@@BEGIN uptrack_unit", "enabled", "@@BEGIN uptrack_uname", "5.15.0-2.el9uek.x86_64",
-            "@@BEGIN pending_security", "@@END",
+            "@@END",
         ])
         n = patchd.parse_remote(text)
         self.assertTrue(n["scan_ok"])
         self.assertFalse(n["auto_engine"])
         self.assertTrue(n["reboot_required"])
         self.assertTrue(n["ksplice"])
+        # 구역이 없으면 건수를 모른다. 0건으로 보이면 안 된다.
         self.assertEqual(n["pending"], {"security": None, "other": None})
+        self.assertIsNone(n["metadata_at"])
         self.assertEqual(n["last_auto_run"], int(datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC).timestamp()))
 
     def test_missing_os(self):
         n = patchd.parse_remote("garbage")
         self.assertFalse(n["scan_ok"])
         self.assertTrue(n["error"])
+
+
+NOW = 1_800_000_000
+HOUR = 3600
+DNF_HEAD = "\n".join(["@@BEGIN kernel", "5.15.0", "@@BEGIN uptime", "2024-01-01 00:00:00", "@@BEGIN tz", "+0000",
+                      "@@BEGIN os", "dnf", "@@BEGIN needs_restarting", "rc=0"]) + "\n"
+SEC_LIST = "openssl.x86_64   3.0.7-27.el9   ol9_baseos_latest\nglibc.x86_64      2.34-100.el9   ol9_baseos_latest\n"
+ALL_LIST = SEC_LIST + "vim-minimal.x86_64   2:8.2.2637-21.el9   ol9_baseos_latest\n" \
+    "python3-libs.noarch   3.9.18-3.el9   ol9_appstream\n" \
+    "kernel-uek-core.x86_64\n    5.15.0-209.161.7.2.el9uek   ol9_UEKR7\n"
+
+
+def meta(*ages, now=NOW):
+    """저장소별 캐시 나이(시간)로 dnf_meta 구역을 만든다. None은 캐시가 없는 저장소다."""
+    lines = ["now %d" % now]
+    for i, age in enumerate(ages):
+        lines.append("repo %s repo%d" % ("missing" if age is None else now - int(age * HOUR), i))
+    return "\n".join(lines) + "\n"
+
+
+def dnf_text(sec=SEC_LIST + "@@RC 100\n", everything=ALL_LIST + "@@RC 100\n", meta_text=None):
+    meta_text = meta(1, 20) if meta_text is None else meta_text
+    out = DNF_HEAD + "@@BEGIN dnf_meta\n" + meta_text
+    if sec is not None:
+        out += "@@BEGIN dnf_security\n" + sec
+    if everything is not None:
+        out += "@@BEGIN dnf_all\n" + everything
+    return out + "@@END\n"
+
+
+class DnfCheckTest(unittest.TestCase):
+    def parse(self, text):
+        return patchd.parse_dnf_check(text.splitlines())
+
+    def test_rc_zero_is_empty_list(self):
+        self.assertEqual(self.parse("@@RC 0"), [])
+
+    def test_rc_100_lists_packages(self):
+        got = self.parse(SEC_LIST + "@@RC 100")
+        self.assertEqual(got, [("openssl.x86_64", "3.0.7-27.el9", "ol9_baseos_latest"),
+                               ("glibc.x86_64", "2.34-100.el9", "ol9_baseos_latest")])
+
+    def test_other_exit_codes_and_missing_marker_are_unknown(self):
+        for rc in (1, 2, 124, 125, 126, 127, 255):
+            with self.subTest(rc=rc):
+                self.assertIsNone(self.parse(SEC_LIST + "@@RC %d" % rc))
+        self.assertIsNone(self.parse(SEC_LIST))
+        self.assertIsNone(self.parse(""))
+        self.assertIsNone(self.parse("@@RC"))
+        self.assertIsNone(self.parse("@@RC abc"))
+
+    def test_rc_100_without_any_package_is_unknown(self):
+        self.assertIsNone(self.parse("@@RC 100"))
+        self.assertIsNone(self.parse("\n\n@@RC 100"))
+
+    def test_long_name_wraps_to_next_line(self):
+        got = self.parse(ALL_LIST + "@@RC 100")
+        self.assertEqual(len(got), 5)
+        self.assertEqual(got[-1], ("kernel-uek-core.x86_64", "5.15.0-209.161.7.2.el9uek", "ol9_UEKR7"))
+
+    def test_security_lines_are_ignored(self):
+        text = ("Security: kernel-core-5.14.0-1.el9.x86_64 is an installed security update\n"
+                "Security: kernel-core-5.14.0-2.el9.x86_64 is the currently running version\n" + SEC_LIST + "@@RC 100")
+        self.assertEqual(len(self.parse(text)), 2)
+
+    def test_obsoleting_packages_are_not_counted(self):
+        text = SEC_LIST + "\nObsoleting Packages\nnewpkg.x86_64  2.0-1.el9  ol9_baseos_latest\n    oldpkg.x86_64  1.0-1.el9  @ol9\n@@RC 100"
+        self.assertEqual(len(self.parse(text)), 2)
+
+    def test_leftover_tokens_are_unknown(self):
+        self.assertIsNone(self.parse(SEC_LIST + "extra\n@@RC 100"))
+        self.assertIsNone(self.parse(SEC_LIST + "extra token\n@@RC 100"))
+
+    def test_first_token_must_look_like_name_dot_arch(self):
+        self.assertIsNone(self.parse("openssl 3.0.7-27.el9 ol9_baseos_latest\n@@RC 100"))
+        self.assertIsNone(self.parse("3.0.7-27.el9 ol9_baseos_latest openssl.x86_64\n@@RC 100"))
+        self.assertIsNone(self.parse("Last metadata expiration check: 0:00:01 ago\n@@RC 100"))
+
+    def test_last_marker_wins(self):
+        self.assertEqual(self.parse("@@RC 1\n@@RC 0"), [])
+
+
+class DnfMetaTest(unittest.TestCase):
+    def parse(self, text):
+        return patchd.parse_dnf_meta(text.splitlines())
+
+    def test_oldest_repo_time_is_used(self):
+        self.assertEqual(self.parse(meta(1, 30, 5)), (NOW - 30 * HOUR, NOW))
+
+    def test_missing_repo_makes_everything_unknown(self):
+        self.assertEqual(self.parse(meta(1, None)), (None, None))
+
+    def test_no_repo_no_now_or_odd_line_is_unknown(self):
+        self.assertEqual(self.parse("now %d\n" % NOW), (None, None))
+        self.assertEqual(self.parse("repo 100 a\n"), (None, None))
+        self.assertEqual(self.parse(""), (None, None))
+        self.assertEqual(self.parse(meta(1) + "repo x b\n"), (None, None))
+        self.assertEqual(self.parse(meta(1) + "repo 100\n"), (None, None))
+        self.assertEqual(self.parse(meta(1) + "garbage\n"), (None, None))
+        self.assertEqual(self.parse(meta(1) + "now %d\n" % NOW), (None, None))
+
+
+class DnfNodeTest(unittest.TestCase):
+    def node(self, **kw):
+        return patchd.parse_remote(dnf_text(**kw))
+
+    def test_counts_and_packages(self):
+        n = self.node()
+        self.assertTrue(n["scan_ok"])
+        self.assertEqual(n["pending"], {"security": 2, "other": 3})
+        self.assertEqual(n["metadata_at"], NOW - 20 * HOUR)
+        self.assertEqual([(p["name"], p["class"]) for p in n["packages"]], [
+            ("glibc.x86_64", "security"), ("openssl.x86_64", "security"), ("kernel-uek-core.x86_64", "other"),
+            ("python3-libs.noarch", "other"), ("vim-minimal.x86_64", "other")])
+        self.assertEqual(n["packages"][0], {"name": "glibc.x86_64", "class": "security", "from": "", "to": "2.34-100.el9"})
+        self.assertEqual(n["dropped"], 0)
+
+    def test_zero_counts_when_dnf_says_nothing_to_do(self):
+        n = self.node(sec="@@RC 0\n", everything="@@RC 0\n")
+        self.assertEqual(n["pending"], {"security": 0, "other": 0})
+        self.assertEqual(n["packages"], [])
+
+    def test_security_only_failure_makes_both_unknown(self):
+        n = self.node(sec="@@RC 1\n")
+        self.assertEqual(n["pending"], {"security": None, "other": None})
+        self.assertEqual(n["packages"], [])
+
+    def test_all_only_failure_makes_only_other_unknown(self):
+        n = self.node(everything="@@RC 124\n")
+        self.assertEqual(n["pending"], {"security": 2, "other": None})
+        self.assertEqual([p["class"] for p in n["packages"]], ["security", "security"])
+
+    def test_timeout_and_missing_sections(self):
+        n = self.node(sec="@@RC 124\n", everything="@@RC 124\n")
+        self.assertEqual(n["pending"], {"security": None, "other": None})
+        n = self.node(sec=None, everything=None)
+        self.assertEqual(n["pending"], {"security": None, "other": None})
+        self.assertTrue(n["scan_ok"])
+
+    def test_one_repo_over_96_hours_makes_counts_unknown(self):
+        n = self.node(meta_text=meta(1, 97, 2))
+        self.assertEqual(n["pending"], {"security": None, "other": None})
+        self.assertEqual(n["packages"], [])
+        self.assertEqual(n["metadata_at"], NOW - 97 * HOUR)  # 화면이 기준 시각을 보여 줄 수 있게 남긴다.
+
+    def test_exactly_96_hours_is_still_fresh(self):
+        n = self.node(meta_text=meta(96))
+        self.assertEqual(n["pending"], {"security": 2, "other": 3})
+        self.assertEqual(self.node(meta_text=meta(96.01))["pending"], {"security": None, "other": None})
+
+    def test_missing_repo_cache_makes_counts_unknown(self):
+        n = self.node(meta_text=meta(1, None))
+        self.assertEqual(n["pending"], {"security": None, "other": None})
+        self.assertIsNone(n["metadata_at"])
+
+    def test_no_meta_section_makes_counts_unknown(self):
+        n = patchd.parse_remote(DNF_HEAD + "@@BEGIN dnf_security\n@@RC 0\n@@BEGIN dnf_all\n@@RC 0\n@@END\n")
+        self.assertEqual(n["pending"], {"security": None, "other": None})
+
+    def test_unsafe_names_are_counted_but_not_listed(self):
+        sec = "bad$(id).x86_64 1.0 repo\nopenssl.x86_64 3.0.7;rm repo\nglibc.x86_64 2.34 repo\n@@RC 100\n"
+        n = self.node(sec=sec, everything=sec)
+        self.assertEqual(n["pending"], {"security": 3, "other": 0})
+        self.assertEqual([p["name"] for p in n["packages"]], ["glibc.x86_64"])
+        self.assertEqual(n["dropped"], 2)
+
+    def test_package_cap(self):
+        many = "".join("p%03d.noarch 1.0 repo\n" % i for i in range(250)) + "@@RC 100\n"
+        n = self.node(sec="@@RC 0\n", everything=many)
+        self.assertEqual(n["pending"], {"security": 0, "other": 250})
+        self.assertEqual(len(n["packages"]), patchd.MAX_PACKAGES)
+
+    def test_other_excludes_security_names_by_name_and_arch(self):
+        sec = "openssl.x86_64 3.0.7 repo\n@@RC 100\n"
+        everything = "openssl.x86_64 3.0.7 repo\nopenssl.i686 3.0.7 repo\n@@RC 100\n"
+        n = self.node(sec=sec, everything=everything)
+        self.assertEqual(n["pending"], {"security": 1, "other": 1})
+
+    def test_duplicate_name_arch_is_counted_once(self):
+        sec = "openssl.x86_64 3.0.7 repo\nopenssl.x86_64 3.0.8 repo2\nglibc.x86_64 2.34 repo\n@@RC 100\n"
+        everything = ("openssl.x86_64 3.0.7 repo\nvim.x86_64 9.0 repo\nvim.x86_64 9.1 repo2\nvim.x86_64 9.1 repo3\n"
+                      "bash.x86_64 5.1 repo\n@@RC 100\n")
+        n = self.node(sec=sec, everything=everything)
+        self.assertEqual(n["pending"], {"security": 2, "other": 2})
+        self.assertEqual([(p["name"], p["class"]) for p in n["packages"]], [
+            ("glibc.x86_64", "security"), ("openssl.x86_64", "security"), ("bash.x86_64", "other"), ("vim.x86_64", "other")])
+
+    def test_apt_node_has_no_metadata_time(self):
+        n = patchd.parse_remote("@@BEGIN os\napt\n@@BEGIN upgradable\n@@END\n")
+        self.assertIsNone(n["metadata_at"])
+        self.assertIsNone(patchd.empty_node()["metadata_at"])
+
+
+class RemoteScriptTest(unittest.TestCase):
+    def test_script_is_valid_shell(self):
+        for shell in ("sh", "bash"):
+            path = shutil.which(shell)
+            if not path:
+                continue
+            with self.subTest(shell=shell):
+                proc = subprocess.run([path, "-n"], input=patchd.REMOTE_SCRIPT, capture_output=True, text=True, timeout=30)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_dnf_sections_and_stdin_safety(self):
+        script = patchd.REMOTE_SCRIPT
+        self.assertNotIn("pending_security", script)
+        self.assertNotIn("pending-security", script)
+        for name in ("dnf_meta", "dnf_security", "dnf_all"):
+            self.assertEqual(script.count('echo "@@BEGIN %s"' % name), 1)
+        self.assertEqual(script.count("export LC_ALL=C"), 1)
+        calls = [l for l in script.splitlines() if " dnf " in l and "check-update" in l]
+        self.assertEqual(len(calls), 2)
+        for line in calls:
+            self.assertIn("-C", line.split())
+            self.assertIn("</dev/null", line)
+            self.assertIn("timeout 150", line)
+        self.assertIn("--security", calls[0])
+        self.assertNotIn("--security", calls[1])
+
+    def test_meta_block_is_the_reviewed_script(self):
+        doc = Path(__file__).resolve().parent.parent.parent / "docs" / "패치정확도" / "dnf-meta.sh"
+        if not doc.exists():
+            self.skipTest("공개판에는 설계 문서가 없다")
+        block = doc.read_text(encoding="utf-8").split('echo "@@BEGIN dnf_meta"\n', 1)[1]
+        self.assertIn(block, patchd.REMOTE_SCRIPT)
+
+    # ---- 가짜 sudo, dnf, timeout 등을 PATH에 두고 REMOTE_SCRIPT를 sh -s로 실제 실행한다. 진짜 dnf나 ssh는 쓰지 않는다.
+
+    FAKE_TOOLS = {
+        "uname": 'echo 5.15.0-test\n',
+        "uptime": 'echo "2026-01-01 00:00:00"\n',
+        "systemctl": 'echo disabled\nexit 1\n',
+        "timeout": 'shift\nexec "$@"\n',
+        "sudo": (
+            '[ "$1" = "-n" ] && shift\n'
+            'if [ "$1" = sh ] && [ "$2" = -s ]; then\n'
+            '  cat > "$FAKE_DIR/meta_stdin"\n'
+            '  echo "now $FAKE_NOW"; echo "repo $FAKE_REPO ol9_baseos_latest"; exit 0\n'
+            'fi\n'
+            'exec "$@"\n'),
+        "dnf": (
+            'case " $* " in *" --security "*) k=sec;; *) k=all;; esac\n'
+            'echo "$*" >> "$FAKE_DIR/dnf_calls"\n'
+            '[ -f "$FAKE_DIR/eat_stdin" ] && cat >/dev/null\n'
+            'cat "$FAKE_DIR/$k.out" 2>/dev/null\n'
+            'exit "$(cat "$FAKE_DIR/$k.rc")"\n'),
+    }
+    REAL_TOOLS = ("cat", "date", "tail", "nice")
+
+    def run_remote_script(self, sec, all_, sec_rc, all_rc, eat_stdin=False, repo_age=3600):
+        sh = shutil.which("sh")
+        for tool in self.REAL_TOOLS:
+            if not shutil.which(tool):
+                self.skipTest("%s가 없는 환경이다" % tool)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fakebin = root / "bin"
+            fakebin.mkdir()
+            for tool in self.REAL_TOOLS:
+                (fakebin / tool).symlink_to(shutil.which(tool))
+            for name, body in self.FAKE_TOOLS.items():
+                f = fakebin / name
+                f.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+                f.chmod(0o755)
+            data = root / "data"
+            data.mkdir()
+            (data / "sec.out").write_text(sec, encoding="utf-8")
+            (data / "all.out").write_text(all_, encoding="utf-8")
+            (data / "sec.rc").write_text(str(sec_rc), encoding="utf-8")
+            (data / "all.rc").write_text(str(all_rc), encoding="utf-8")
+            if eat_stdin:
+                (data / "eat_stdin").write_text("", encoding="utf-8")
+            # PATH를 가짜 폴더 하나로 둔다. 리눅스에서 진짜 apt가 잡히면 dnf 갈래를 타지 않기 때문이다.
+            env = {"PATH": str(fakebin), "FAKE_DIR": str(data), "FAKE_NOW": str(NOW), "FAKE_REPO": str(NOW - repo_age)}
+            proc = subprocess.run([sh, "-s"], input=patchd.REMOTE_SCRIPT, capture_output=True, text=True, timeout=60, env=env)
+            self.dnf_calls = (data / "dnf_calls").read_text(encoding="utf-8").splitlines() if (data / "dnf_calls").exists() else []
+            self.meta_stdin = (data / "meta_stdin").read_text(encoding="utf-8") if (data / "meta_stdin").exists() else ""
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout
+
+    def test_real_run_prints_every_section_after_the_nested_heredoc(self):
+        out = self.run_remote_script("openssl.x86_64 3.0.7-27.el9 ol9_baseos_latest\n", "", 100, 0)
+        sections = [l[len("@@BEGIN "):] for l in out.splitlines() if l.startswith("@@BEGIN ")]
+        self.assertEqual(sections, ["kernel", "uptime", "tz", "os", "auto_timers", "needs_restarting", "rpm_log",
+                                    "uptrack_unit", "uptrack_uname", "dnf_meta", "dnf_security", "dnf_all"])
+        self.assertTrue(out.rstrip().endswith("@@END"))
+        self.assertIn('echo "now $(date +%s)"', self.meta_stdin)  # 안쪽 heredoc 본문이 sudo의 sh -s로 갔다.
+        self.assertEqual(self.dnf_calls, ["-C -q --security check-update", "-C -q check-update"])
+
+    def test_real_run_rc_values_reach_parse_remote(self):
+        sec_list = "openssl.x86_64 3.0.7-27.el9 ol9_baseos_latest\n"
+        all_list = "openssl.x86_64 3.0.7-27.el9 ol9_baseos_latest\nvim.x86_64 9.0-1.el9 ol9_appstream\n"
+        cases = [
+            ((sec_list, 100), (all_list, 100), {"security": 1, "other": 1}),
+            (("", 0), ("", 0), {"security": 0, "other": 0}),
+            (("", 1), (all_list, 100), {"security": None, "other": None}),
+            ((sec_list, 100), ("", 124), {"security": 1, "other": None}),
+            ((sec_list, 100), ("", 1), {"security": 1, "other": None}),
+        ]
+        for (sec, sec_rc), (all_, all_rc), want in cases:
+            with self.subTest(sec_rc=sec_rc, all_rc=all_rc):
+                out = self.run_remote_script(sec, all_, sec_rc, all_rc)
+                self.assertIn("@@RC %d\n" % sec_rc, out)
+                self.assertIn("@@RC %d\n" % all_rc, out)
+                node = patchd.parse_remote(out)
+                self.assertTrue(node["scan_ok"])
+                self.assertEqual(node["pending"], want)
+
+    def test_real_run_old_repo_cache_makes_counts_unknown(self):
+        out = self.run_remote_script("", "", 0, 0, repo_age=97 * 3600)
+        self.assertEqual(patchd.parse_remote(out)["pending"], {"security": None, "other": None})
+        out = self.run_remote_script("", "", 0, 0, repo_age=3600)
+        self.assertEqual(patchd.parse_remote(out)["pending"], {"security": 0, "other": 0})
+
+    def test_real_run_dnf_that_eats_stdin_does_not_cut_the_script(self):
+        out = self.run_remote_script("openssl.x86_64 3.0.7-27.el9 ol9_baseos_latest\n", "", 100, 0, eat_stdin=True)
+        self.assertTrue(out.rstrip().endswith("@@END"))
+        self.assertIn("@@BEGIN dnf_all", out)
+        self.assertEqual(patchd.parse_remote(out)["pending"], {"security": 1, "other": 0})
+
+    def test_timeouts(self):
+        self.assertEqual(patchd.SCAN_TIMEOUT, 420)
+        self.assertEqual(patchd.IMAGES_TIMEOUT, 120)
+        self.assertGreater(patchd.SCAN_TIMEOUT, 150 * 2)
+        self.assertEqual(patchd.DNF_META_MAX_AGE, 96 * 3600)
+
+    def test_timeout_messages_use_each_limit(self):
+        def slow(alias):
+            raise subprocess.TimeoutExpired("ssh", 1)
+        self.assertIn("420", patchd.scan_node({"id": "a", "ssh": "u@h"}, slow, lambda i, t: i)["error"])
+
+        def slow_images(node_id, alias):
+            raise subprocess.TimeoutExpired("ssh", 1)
+        pub, _ = patchd.scan_images_node("a", "a", slow_images, None)
+        self.assertIn("120", pub["error"])
+        self.assertEqual(patchd.run_images_script.__defaults__, (patchd.IMAGES_TIMEOUT,))
+        self.assertEqual(patchd.run_remote.__defaults__, (patchd.SCAN_TIMEOUT,))
 
 
 class KevTest(unittest.TestCase):

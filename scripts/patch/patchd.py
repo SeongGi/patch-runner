@@ -11,7 +11,8 @@
   python3 scripts/patch/patchd.py scan            # 서버 조회 뒤 state/patch.json을 쓴다
   python3 scripts/patch/patchd.py kev [--input F] # KEV를 받아 state/kev.json을 쓴다
   python3 scripts/patch/patchd.py images          # 컨테이너 이미지의 갱신 여부를 조회해 state/images.json을 쓴다
-  python3 scripts/patch/patchd.py run             # scan, kev, images, notify를 차례로 한다(cron 진입점)
+  python3 scripts/patch/patchd.py packages        # 관리 호스트(macOS)에 설치된 Homebrew와 macOS 업데이트를 조회해 state/packages.json을 쓴다
+  python3 scripts/patch/patchd.py run             # scan, kev, images, packages, notify를 차례로 한다(cron 진입점)
   python3 scripts/patch/patchd.py notify [--dry-run]  # 알릴 일과 재부팅 승인 요청을 텔레그램으로 보낸다
   python3 scripts/patch/patchd.py approvals       # 받은 승인을 처리한다(cron이 5분마다 부른다)
   python3 scripts/patch/patchd.py jobs            # 화면 요청을 큐로 옮기고 하나씩 실행한다(cron이 매분 부른다)
@@ -31,6 +32,7 @@ import os
 import re
 import secrets
 import shlex
+import socket
 import stat
 import subprocess
 import sys
@@ -49,7 +51,8 @@ STATE_DIR = ROOT / "state"
 SETTINGS_PATH = ROOT / "config" / "patchd.json"
 
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
-SCAN_TIMEOUT = 120
+SCAN_TIMEOUT = 420  # 서버 조회다. dnf 건수 조회가 두 번 최대 150초씩 걸린다.
+IMAGES_TIMEOUT = 120  # 컨테이너 조회다.
 KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 KEV_TIMEOUT = 30
 KEV_DAYS = 30
@@ -57,6 +60,8 @@ USER_AGENT = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.3
               "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
 MAX_PACKAGES = 200
 NAME_MAX = 80
+# dnf는 저장소를 확인할 때마다 캐시의 메타데이터 시각을 고친다. 만료 48시간에 타이머가 하루 한 번이고 무작위 지연이 1시간이다.
+DNF_META_MAX_AGE = 96 * 3600
 
 # 원격 출력에서 온 글은 지표 라벨에 들어가므로 이 모양에 맞는 것만 남긴다.
 TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+._:~-]*$")
@@ -65,6 +70,7 @@ DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
 # 원격에서 실행하는 고정 본문이다. 읽기 전용 명령만 있다.
 # 패키지 메타데이터 갱신(apt-get update, dnf makecache)도 하지 않는다.
+# dnf 건수는 캐시만 읽고(-C) 저장소 목록을 받지 않는다. 이 본문은 sh -s의 표준 입력이므로 안에서 부르는 dnf에는 </dev/null을 준다.
 REMOTE_SCRIPT = r"""
 export LC_ALL=C
 echo "@@BEGIN kernel"; uname -r
@@ -95,10 +101,27 @@ elif command -v dnf >/dev/null 2>&1; then
   echo "@@BEGIN uptrack_unit"; systemctl is-enabled uptrack 2>/dev/null || true
   echo "@@BEGIN uptrack_uname"
   if command -v uptrack-uname >/dev/null 2>&1; then sudo -n uptrack-uname -r 2>/dev/null || echo "@@FAIL"; else echo "@@MISSING"; fi
-  echo "@@BEGIN pending_security"
-  if sudo -n test -f /var/log/secdash/pending-security.txt 2>/dev/null; then
-    echo "@@PRESENT"; sudo -n cat /var/log/secdash/pending-security.txt 2>/dev/null
-  fi
+  echo "@@BEGIN dnf_meta"
+  sudo -n sh -s <<'META' 2>/dev/null
+echo "now $(date +%s)"
+ids=$(awk '
+  function flush() { if (id != "" && on) print id }
+  /^[ \t]*\[/ { flush(); id=$0; sub(/^[ \t]*\[/, "", id); sub(/\].*$/, "", id); on=1; next }
+  /^[ \t]*enabled[ \t]*=/ { v=$0; sub(/^[^=]*=[ \t]*/, "", v); sub(/[ \t\r]*$/, "", v); v=tolower(v); on=!(v=="0"||v=="false"||v=="no"||v=="off") }
+  ENDFILE { flush(); id="" }
+' /etc/yum.repos.d/*.repo)
+for id in $ids; do
+  t=$(for f in /var/cache/dnf/"$id"-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/repodata/*primary.xml*; do
+    [ -f "$f" ] && stat -c %Y "$f"; done | sort -n | tail -n 1)
+  echo "repo ${t:-missing} $id"
+done
+META
+  echo "@@BEGIN dnf_security"
+  out=$(sudo -n timeout 150 nice -n 10 dnf -C -q --security check-update </dev/null 2>/dev/null); rc=$?
+  printf '%s\n' "$out"; echo "@@RC $rc"
+  echo "@@BEGIN dnf_all"
+  out=$(sudo -n timeout 150 nice -n 10 dnf -C -q check-update </dev/null 2>/dev/null); rc=$?
+  printf '%s\n' "$out"; echo "@@RC $rc"
 else
   echo "@@BEGIN os"; echo unknown
 fi
@@ -490,12 +513,101 @@ def parse_rpm_log_time(lines: list) -> int | None:
     return None
 
 
+DNF_ARCH_RE = re.compile(r"^\S+\.(noarch|src|x86_64(_v[0-9])?|aarch64|i[3-6]86|ppc64(le)?|s390x?|armv[5-8][a-z0-9]*|riscv64|loongarch64)$")
+DNF_RC_RE = re.compile(r"^@@RC ([0-9]{1,3})$")
+EPOCH_RE = re.compile(r"^[0-9]{1,12}$")
+
+
+def parse_dnf_check(lines: list) -> list | None:
+    """dnf check-update 구역을 읽어 (이름.아키텍처, 버전, 저장소) 목록을 돌려준다. 건수를 믿을 수 없으면 None이다.
+
+    마지막 @@RC가 0이면 빈 목록이고 100이면 패키지 목록이며 그 밖이나 표식 없음은 None이다.
+    dnf는 파이프로 내보낼 때도 긴 이름을 다음 줄로 넘기므로 공백으로 나눈 토큰을 세 개씩 묶는다.
+    Security: 줄과 Obsoleting Packages 이후는 읽지 않는다. 100인데 하나도 읽지 못하거나 토큰이 남으면 None이다.
+    """
+    rc = None
+    body: list = []
+    for line in lines:
+        m = DNF_RC_RE.match(line.strip())
+        if m:
+            rc = int(m.group(1))
+        else:
+            body.append(line)
+    if rc == 0:
+        return []
+    if rc != 100:
+        return None
+    tokens: list = []
+    for line in body:
+        text = line.strip()
+        if text.startswith("Obsoleting Packages"):
+            break
+        if text and not text.startswith("Security:"):
+            tokens.extend(text.split())
+    if not tokens or len(tokens) % 3:
+        return None
+    items = [tuple(tokens[i:i + 3]) for i in range(0, len(tokens), 3)]
+    if not all(DNF_ARCH_RE.match(name) for name, _, _ in items):
+        return None
+    return items
+
+
+def parse_dnf_meta(lines: list) -> tuple:
+    """dnf_meta 구역을 (가장 오래된 저장소 캐시 시각, 서버의 현재 시각)으로 읽는다. 하나라도 어긋나면 (None, None)이다.
+
+    줄은 'now 시각'과 'repo 시각 id'이고 캐시가 없는 저장소는 'repo missing id'다. missing이 있거나 저장소가 없으면 모른다.
+    """
+    now = None
+    times: list = []
+    for line in lines:
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == "now" and len(parts) == 2 and EPOCH_RE.match(parts[1]) and now is None:
+            now = int(parts[1])
+        elif parts[0] == "repo" and len(parts) == 3 and EPOCH_RE.match(parts[1]):
+            times.append(int(parts[1]))
+        else:
+            return None, None
+    if now is None or not times:
+        return None, None
+    return min(times), now
+
+
+def dnf_pending(security: list | None, everything: list | None) -> dict:
+    """보안 목록과 전체 목록을 노드의 pending, packages, dropped로 바꾼다.
+
+    보안 목록을 모르면 일반도 모른다. 전체 목록만 모르면 일반만 모른다. 일반은 전체에서 보안의 이름.아키텍처를 뺀 것이다.
+    건수는 이름.아키텍처로 중복을 없앤 뒤 TOKEN_RE로 거르기 전에 세고 거른 수는 dropped에 담는다. dnf는 옛 버전을 주지 않아 from은 빈 문자열이다.
+    """
+    if security is None:
+        return {"pending": {"security": None, "other": None}, "packages": [], "dropped": 0}
+
+    def unique(items: list) -> list:  # 같은 이름.아키텍처가 두 번 나와도 한 건으로 센다.
+        seen: set = set()
+        return [x for x in items if not (x[0] in seen or seen.add(x[0]))]
+    security = unique(security)
+    secured = {name for name, _, _ in security}
+    other = None if everything is None else [x for x in unique(everything) if x[0] not in secured]
+    packages: list = []
+    dropped = 0
+    for cls, items in (("security", security), ("other", other or [])):
+        for name, version, _repo in items:
+            if TOKEN_RE.match(name) and TOKEN_RE.match(version):
+                packages.append({"name": name, "class": cls, "from": "", "to": version})
+            else:
+                dropped += 1
+    packages.sort(key=lambda p: (p["class"] != "security", p["name"]))
+    return {"pending": {"security": len(security), "other": None if other is None else len(other)},
+            "packages": packages[:MAX_PACKAGES], "dropped": dropped}
+
+
 def empty_node(error: str = "") -> dict:
     return {
         "scan_ok": False, "error": error, "os": None, "kernel": None, "auto_engine": None,
         "pending": {"security": None, "other": None}, "packages": [], "reboot_required": None,
         "reboot_pkgs": [], "last_auto_run": None, "last_auto_result": "unknown",
-        "uptime_since": None, "ksplice": None, "dropped": 0,
+        "uptime_since": None, "ksplice": None, "dropped": 0, "metadata_at": None,
     }
 
 
@@ -551,11 +663,15 @@ def parse_remote(text: str) -> dict:
             node["ksplice"] = False
         if uname and not uname.startswith("@@") and TOKEN_RE.match(uname):
             node["ksplice_kernel"] = uname
-        pend = sections.get("pending_security")
-        if pend and pend[0].strip() == "@@PRESENT":
-            node["pending"] = {"security": len([l for l in pend[1:] if l.strip()]), "other": None}
-        else:
-            node["pending"] = {"security": None, "other": None}
+        # 목록 기준 시각이 너무 오래됐거나 읽지 못했으면 캐시의 건수를 믿지 않는다. 0건이나 최신으로 보이면 안 된다.
+        node["metadata_at"], server_now = parse_dnf_meta(sections.get("dnf_meta") or [])
+        security = parse_dnf_check(sections.get("dnf_security") or [])
+        everything = parse_dnf_check(sections.get("dnf_all") or [])
+        if node["metadata_at"] is None or server_now - node["metadata_at"] > DNF_META_MAX_AGE:
+            security = everything = None
+        dnf = dnf_pending(security, everything)
+        node["pending"], node["packages"] = dnf["pending"], dnf["packages"]
+        node["dropped"] += dnf["dropped"]
     return node
 
 
@@ -687,12 +803,15 @@ def rescan_node(state_dir: Path, node: dict, runner=run_remote, alias_of=admin_a
 
 
 def cmd_scan(state_dir: Path = STATE_DIR, assets: dict | None = None, runner=run_remote,
-             alias_of=admin_alias, now=time.time, version_runner=None, after_version_change=None) -> int:
+             alias_of=admin_alias, now=time.time, version_runner=None, after_version_change=None, progress=None) -> int:
+    """progress(노드 id)는 서버 조회를 시작할 때마다 부른다. 오래 걸리는 조회가 멈춘 것으로 보이지 않게 하는 용도다."""
     assets = assets if assets is not None else load_assets()
     t0 = now()
     nodes: dict = {}
     for node in assets["ssh_nodes"]:
         started = time.time()
+        if progress:
+            progress(node["id"])
         nodes[node["id"]] = scan_node(node, runner, alias_of)
         nodes[node["id"]]["scanned_at"] = int(now())
         r = nodes[node["id"]]
@@ -1324,7 +1443,7 @@ def health_diff(before: dict, after: dict) -> list:
 
 def ssh_run(alias: str, command: str, stdin: str | None = None, timeout: int = 60) -> str:
     proc = subprocess.run(["ssh", *SSH_OPTS, alias, command], input=stdin,
-                          capture_output=True, text=True, timeout=timeout)
+                          capture_output=True, text=True, errors="replace", timeout=timeout)
     if proc.returncode != 0:
         raise RuntimeError("ssh 종료 코드 %d" % proc.returncode)
     return proc.stdout
@@ -1594,7 +1713,7 @@ def images_script(local: bool) -> str:
     return head + IMAGES_SCRIPT
 
 
-def run_images_script(node_id: str, alias: str | None, timeout: int = SCAN_TIMEOUT) -> str:
+def run_images_script(node_id: str, alias: str | None, timeout: int = IMAGES_TIMEOUT) -> str:
     """alias가 None이면 관리 호스트 로컬에서 돌리고 아니면 ssh로 돌린다."""
     if alias is None:
         cmd = ["/bin/sh", "-s"]
@@ -1859,7 +1978,7 @@ def scan_images_node(node_id: str, alias: str | None, images_runner, lookup) -> 
     try:
         state, containers, digests = parse_images_output(images_runner(node_id, alias))
     except subprocess.TimeoutExpired:
-        return {"scan_ok": False, "error": "시간 제한 %d초를 넘었습니다" % SCAN_TIMEOUT, "containers": []}, []
+        return {"scan_ok": False, "error": "시간 제한 %d초를 넘었습니다" % IMAGES_TIMEOUT, "containers": []}, []
     except Exception as exc:
         return {"scan_ok": False, "error": safe_error(exc), "containers": []}, []
     if state == "absent":
@@ -1877,13 +1996,15 @@ def images_nodes(assets: dict) -> list:
 
 
 def cmd_images(state_dir: Path = STATE_DIR, assets: dict | None = None, images_runner=run_images_script,
-               alias_of=admin_alias, http=registry_http, now=time.time) -> int:
+               alias_of=admin_alias, http=registry_http, now=time.time, progress=None) -> int:
     assets = assets if assets is not None else load_assets()
     lookup = make_lookup(http)
     t0 = now()
     nodes: dict = {}
     for node_id, ssh in images_nodes(assets):
         started = time.time()
+        if progress:
+            progress(node_id)
         alias = None if ssh is None else alias_of(node_id, ssh)
         pub, _ = scan_images_node(node_id, alias, images_runner, lookup)
         if pub is None:
@@ -1914,6 +2035,193 @@ def rescan_images_node(state_dir: Path, node_id: str, assets: dict, images_runne
         pub["scanned_at"] = int(now())
     merge_node(state_dir, "images.json", node_id, pub, now, started=t0)
     return pub
+
+
+# ---------------------------------------------------------------- 설치 패키지(관리 호스트의 Homebrew와 macOS)
+# 화면에는 목록과 명령만 보인다. 실행 환경이 바뀌면 돌고 있는 작업이 깨질 수 있어 설치는 하지 않는다.
+# patch.json에 넣지 않는 까닭은 그 파일의 노드가 곧 OS 작업 버튼과 요청 허용 목록이 되기 때문이다.
+
+BREW_PATHS = ("/opt/homebrew/bin/brew", "/usr/local/bin/brew")
+SOFTWAREUPDATE = "/usr/sbin/softwareupdate"
+BREW_TIMEOUT = 300
+# brew는 목록을 받거나 확인하는 데 성공했을 때만 목록 파일의 수정 시각을 고친다. 이 시각이 오래됐으면 outdated의 결과를 믿지 않는다.
+BREW_LIST_MAX_AGE = 36 * 3600
+# 자동 갱신 간격을 1시간으로 줄이고 안내 글을 끈다. 환경 변수를 바꾸는 일은 /usr/bin/env가 맡는다(cron의 환경에 기대지 않는다).
+BREW_ENV = ["/usr/bin/env", "HOMEBREW_AUTO_UPDATE_SECS=3600", "HOMEBREW_NO_ENV_HINTS=1"]
+SOFTWAREUPDATE_TIMEOUT = 180
+PKG_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9+._@-]*(/[A-Za-z0-9][A-Za-z0-9+._@-]*){0,2}")
+PKG_VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9+._:~,-]*")  # fullmatch로 쓴다. $는 끝의 줄바꿈 앞에서도 맞는다.
+MACOS_NONE_RE = re.compile(r"No new software available|No updates are available")
+MACOS_TITLE_RE = re.compile(r"^Title:\s*(.+?),\s*Version:\s*([^,\s]*)")
+MACOS_TITLE_MAX = 80
+
+
+def find_brew(paths=BREW_PATHS, exists=os.path.isfile) -> str | None:
+    return next((p for p in paths if exists(p)), None)
+
+
+def brew_list_mtime(environ: dict | None = None, home: str | None = None) -> int | None:
+    """Homebrew 목록 파일의 가장 새 수정 시각을 돌려준다. 읽지 못하면 None이다.
+
+    api/internal/packages.*.jws.json 가운데 가장 새것을 보고 하나도 없으면 api/formula.jws.json을 본다.
+    환경 변수 HOMEBREW_CACHE가 있으면 그 폴더를 쓴다.
+    """
+    env = os.environ if environ is None else environ
+    cache = Path(env.get("HOMEBREW_CACHE") or (Path(home) if home else Path.home()) / "Library" / "Caches" / "Homebrew")
+    files = sorted((cache / "api" / "internal").glob("packages.*.jws.json")) or [cache / "api" / "formula.jws.json"]
+    times = []
+    for f in files:
+        try:
+            times.append(f.stat().st_mtime)
+        except OSError:
+            pass
+    return int(max(times)) if times else None
+
+
+def run_packages_cmd(argv: list, timeout: int) -> tuple:
+    """(종료 코드, stdout, stderr)를 돌려준다. 시간 초과는 124이고 실행 실패는 127이다."""
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout,
+                              stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return 124, "", ""
+    except OSError:
+        return 127, "", ""
+    return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+def _pkg_source(ok: bool, error: str = "", count: int | None = None, dropped: int = 0) -> dict:
+    return {"ok": ok, "error": error, "count": count, "dropped": dropped}
+
+
+def _pkg_item(source: str, name, old, new) -> dict | None:
+    """이름과 버전이 규칙에 맞는 항목만 돌려준다. old가 빈 값이면 from은 빈 문자열이다."""
+    def good(value, pattern) -> bool:
+        return isinstance(value, str) and len(value) <= NAME_MAX and pattern.fullmatch(value) is not None
+    if not (good(name, PKG_NAME_RE) and good(new, PKG_VERSION_RE) and (old == "" or good(old, PKG_VERSION_RE))):
+        return None
+    return {"source": source, "name": name, "from": old, "to": new}
+
+
+def parse_brew_outdated(text: str) -> tuple | None:
+    """brew outdated --json=v2의 출력을 (항목 목록, 거르기 전 건수, 버린 수)로 읽는다. JSON이 아니면 None이다.
+
+    brew는 JSON 앞에 안내 글을 붙일 수 있어 첫 {부터 읽는다. pinned는 업데이트 대상이 아니므로 세지 않는다.
+    """
+    start = (text or "").find("{")
+    if start < 0:
+        return None
+    try:
+        data, _ = json.JSONDecoder().raw_decode(text[start:])
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("formulae"), list) or not isinstance(data.get("casks"), list):
+        return None
+    items: list = []
+    count = dropped = 0
+    for source, entries in (("brew", data["formulae"]), ("cask", data["casks"])):
+        for e in entries:
+            if isinstance(e, dict) and e.get("pinned") is True:
+                continue
+            count += 1
+            item = None
+            if isinstance(e, dict):
+                installed = e.get("installed_versions")
+                if isinstance(installed, list):
+                    installed = installed[-1] if installed else ""
+                item = _pkg_item(source, e.get("name"), installed if isinstance(installed, str) else "",
+                                 e.get("current_version"))
+            if item is None:
+                dropped += 1
+            else:
+                items.append(item)
+    items.sort(key=lambda i: (i["source"], i["name"]))
+    return items[:MAX_PACKAGES], count, dropped
+
+
+def parse_softwareupdate(rc: int, stdout: str, stderr: str) -> tuple | None:
+    """softwareupdate -l의 출력을 (항목 목록, 거르기 전 건수, 버린 수)로 읽는다. 0건은 종료 코드 0과 없음 문구가 함께 있을 때만 인정한다.
+
+    항목도 없음 문구도 없으면 None이다(조회가 끝났는지 알 수 없다).
+    """
+    if rc != 0:
+        return None
+    text = (stdout or "") + "\n" + (stderr or "")
+    labels = len(re.findall(r"^\s*\* Label:", text, re.M))
+    items: list = []
+    for line in text.splitlines():
+        m = MACOS_TITLE_RE.match(line.strip())
+        if not m:
+            continue
+        title = CTRL_RE.sub("", m.group(1)).strip()[:MACOS_TITLE_MAX]
+        if title:
+            version = m.group(2)
+            items.append({"source": "macos", "name": title, "from": "",
+                          "to": version if len(version) <= NAME_MAX and PKG_VERSION_RE.fullmatch(version) else ""})
+    if not labels and not items:
+        return ([], 0, 0) if MACOS_NONE_RE.search(text) else None
+    count = max(labels, len(items))
+    return items[:MAX_PACKAGES], count, count - len(items)
+
+
+def collect_packages(runner, brew: str | None, progress=None, list_time=brew_list_mtime, now=time.time) -> tuple:
+    """(항목 목록, 출처별 결과)를 돌려준다. 한쪽이 실패해도 다른 쪽 결과는 남긴다.
+
+    brew가 성공해도 목록 파일의 수정 시각이 BREW_LIST_MAX_AGE보다 오래됐거나 읽지 못하면 건수를 모르는 것으로 둔다.
+    목록을 받지 못한 채 낡은 목록으로 계산한 outdated가 0건으로 보이면 안 된다.
+    """
+    items: list = []
+    sources: dict = {}
+    if brew:
+        rc, out, err = runner([*BREW_ENV, brew, "outdated", "--json=v2"], BREW_TIMEOUT)
+        log_stderr("packages", "brew", err)  # 성공해도 안내 글의 끝 줄은 로그에 남긴다.
+        parsed = parse_brew_outdated(out) if rc == 0 else None
+        listed = list_time() if rc == 0 and parsed is not None else None
+        if rc != 0:
+            sources["brew"] = _pkg_source(False, "brew 종료 코드 %d" % rc)
+        elif parsed is None:
+            sources["brew"] = _pkg_source(False, "brew 출력을 읽지 못했습니다")
+        elif listed is None:
+            sources["brew"] = _pkg_source(False, "Homebrew 목록의 시각을 알 수 없습니다")
+        elif now() - listed > BREW_LIST_MAX_AGE:
+            sources["brew"] = _pkg_source(False, "Homebrew 목록이 오래돼 건수를 알 수 없습니다")
+        else:
+            items += parsed[0]
+            sources["brew"] = _pkg_source(True, "", parsed[1], parsed[2])
+    if progress:
+        progress("macOS 업데이트를 조회하는 중")
+    rc, out, err = runner([SOFTWAREUPDATE, "-l"], SOFTWAREUPDATE_TIMEOUT)
+    if rc != 0:
+        log_stderr("packages", "softwareupdate", err)
+        sources["macos"] = _pkg_source(False, "softwareupdate 종료 코드 %d" % rc)
+    else:
+        parsed = parse_softwareupdate(rc, out, err)
+        if parsed is None:
+            sources["macos"] = _pkg_source(False, "softwareupdate 출력을 읽지 못했습니다")
+        else:
+            items += parsed[0]
+            sources["macos"] = _pkg_source(True, "", parsed[1], parsed[2])
+    return items, sources
+
+
+def cmd_packages(state_dir: Path = STATE_DIR, runner=run_packages_cmd, platform: str | None = None,
+                 brew_finder=find_brew, progress=None, now=time.time, list_time=brew_list_mtime) -> int:
+    """관리 호스트에 설치된 Homebrew와 macOS의 업데이트 목록을 state/packages.json에 쓴다. 설치하지 않는다.
+
+    local_node가 있고 macOS일 때만 돈다. 아니면 파일을 건드리지 않고 0을 돌려준다.
+    한 출처라도 실패하면 1이다. 성공한 출처의 항목은 남긴다.
+    """
+    node_id = SETTINGS["local_node"]
+    if not node_id or (platform or sys.platform) != "darwin":
+        return 0
+    t0 = now()
+    items, sources = collect_packages(runner, brew_finder(), progress, list_time, now)
+    entry = {"scanned_at": int(now()), "sources": sources, "items": items}
+    merge_nodes(state_dir, "packages.json", {node_id: entry}, t0, now)
+    ok = all(v["ok"] for v in sources.values())
+    print("[packages] %s: %s (항목 %d개)" % (node_id, ", ".join(
+        "%s %s" % (k, v["count"] if v["ok"] else "실패") for k, v in sorted(sources.items())), len(items)), flush=True)
+    return 0 if ok else 1
 
 
 # ---------------------------------------------------------------- 화면 요청과 작업 큐
@@ -1978,7 +2286,7 @@ STEPS = {
     "image_update": [("prepare", "사전 확인"), ("backup", "롤백 태그"), ("pull", "새 이미지 받기"),
                      ("up", "다시 띄우기"), ("verify", "상태와 도메인 확인"), ("rollback", "되돌리기"),
                      ("rescan", "다시 조회")],
-    "rescan": [("scan", "서버 조회"), ("images", "앱 조회")],
+    "rescan": [("scan", "서버 조회"), ("images", "컨테이너 조회"), ("packages", "설치 패키지 조회")],
 }
 PROGRESS_INTERVAL = 5
 REMOTE_TAIL_LINES = 8
@@ -2158,11 +2466,17 @@ class Env:
         self.alias_of = admin_alias
         self.runner = run_remote
         self.images_runner = run_images_script
+        self.packages_runner = run_packages_cmd
+        self.packages_platform = None  # None이면 sys.platform이다. 테스트가 고정한다.
+        self.brew_finder = find_brew
+        self.brew_list_time = brew_list_mtime
         self.docker_ready = local_docker_ready
         self.realpath = os.path.realpath
         self.new_id = lambda: secrets.token_hex(6)
         self.version_runner = run_version_probe
         self.nvd_http = nvd_http
+        self.setup_runner = setup_runner
+        self.resolve = resolve_ipv4
         self.active_units = lambda alias: active_patch_units(alias, self.ssh)
         for k, v in kw.items():
             if not hasattr(self, k):
@@ -2337,6 +2651,9 @@ def ingest_requests(state_dir: Path, assets: dict, t: float, new_id=lambda: secr
         patch_ids = set(read_json(state_dir / "patch.json").get("nodes") or {}) & ssh_ids
         image_ids = set(read_json(state_dir / "images.json").get("nodes") or {})
         seen = {j.get("request_id") for j in jobs}
+        setup_items = load_setup_items(state_dir)
+        seen |= {it.get("id") for it in setup_items}
+        setup_touched = False
         kev_index: dict = {}
         items = read_json(state_dir / "kev.json").get("items")
         for it in items if isinstance(items, list) else []:
@@ -2348,6 +2665,16 @@ def ingest_requests(state_dir: Path, assets: dict, t: float, new_id=lambda: secr
             stem = e.name[:-5]
             rid = stem if REQUEST_RE.match(stem) else ""
             data, reason = read_request_file(e.path)
+            if not reason and data.get("action") == "setup_check":
+                if rid and rid in seen:  # 이미 받은 요청이다(지우기 전에 죽었다 다시 본 파일). 기록 없이 버린다.
+                    lines.append("요청 %s 같은 요청이 이미 있어 버렸습니다" % rid)
+                    continue
+                item = ingest_setup_item(data, stem, rid or new_id(), t, setup_items)
+                setup_items.insert(0, item)
+                seen.add(item["id"])
+                setup_touched = True
+                lines.append("요청 %s 점검 %s: %s" % (item["id"], SETUP_STATUS_WORDS[item["status"]], item["input"]["target"]))
+                continue
             fields: dict = {}
             if not reason:
                 fields, reason = validate_request(data, stem, t, patch_ids, image_ids, kev_index)
@@ -2384,6 +2711,8 @@ def ingest_requests(state_dir: Path, assets: dict, t: float, new_id=lambda: secr
             lines.append("요청 %s 접수: %s %s" % (rid, fields["action"], fields["target"]))
         if acks is not None:
             write_atomic(state_dir / "vuln-acks.json", {"acks": acks})
+        if setup_touched:
+            save_setup_items(state_dir, setup_items, t)
         save_jobs(state_dir, jobs, t)
     for e in entries:  # 기록을 저장한 다음 파일을 없앤다. 중간에 죽어도 request_id가 같으면 중복으로 걸러진다.
         try:
@@ -2508,19 +2837,29 @@ def build_apply_script(os_kind: str, scope: str, job_id: str) -> str:
 
 POLL_MARKER_RE = re.compile(r"^@@(UNIT|TAIL|SETUP|TOTAL|UU|DNF)[ \t]*$", re.M)
 PROGRESS_MAX = 5000
+# 진행 로그에서 뺄 소음 줄이다. 원격에서 grep -aE로 거르고(-a가 없으면 NUL이나 깨진 글자가 든 로그를 이진 파일로 보고 줄을 내지 않는다) 받은 뒤에도 같은 식으로 한 번 더 거른다.
+# 설치 결과(ERROR 줄과 == end rc=)는 이 식에 걸리지 않는다.
+LOG_NOISE = r"^(\(Reading database|Get:|Hit:|Ign:)|packages have been installed but needrestart is suspended"
+LOG_NOISE_RE = re.compile(LOG_NOISE)
+
+
+def quiet_lines(text: str) -> list:
+    """원격 로그 본문을 줄로 나누고 소음 줄을 뺀다."""
+    return [l for l in (text or "").splitlines() if not LOG_NOISE_RE.search(l)]
 
 
 def poll_command(job_id: str) -> str:
     """15초마다 ssh 한 번으로 종료 코드와 단위 상태와 로그 진척을 읽는 고정 명령이다. 들어가는 값은 작업 id 하나다."""
     log = shlex.quote("/var/log/secdash/patch-%s.log" % job_id)
     return ("sudo -n cat %s 2>/dev/null; echo; echo @@UNIT; systemctl show -p ActiveState %s; "
-            "echo; echo @@TAIL; sudo -n tail -n %d %s 2>/dev/null; "
+            "echo; echo @@TAIL; sudo -n grep -avE %s %s 2>/dev/null | tail -n %d; "
             "echo; echo @@SETUP; sudo -n grep -c '^Setting up ' %s 2>/dev/null; "
             "echo; echo @@TOTAL; sudo -n grep -E ' upgraded, [0-9]+ newly installed' %s 2>/dev/null | tail -n 1; "
             "echo; echo @@UU; sudo -n grep 'Packages that will be upgraded:' %s 2>/dev/null | tail -n 1; "
             "echo; echo @@DNF; sudo -n grep -E ' [0-9]+/[0-9]+$' %s 2>/dev/null | tail -n 1" % (
                 shlex.quote("/var/log/secdash/patch-%s.rc" % job_id),
-                shlex.quote("secdash-patch-%s.service" % job_id), REMOTE_TAIL_LINES, log, log, log, log, log))
+                shlex.quote("secdash-patch-%s.service" % job_id), shlex.quote(LOG_NOISE), log, REMOTE_TAIL_LINES,
+                log, log, log, log))
 
 
 def parse_poll(text: str) -> dict:
@@ -2533,7 +2872,7 @@ def parse_poll(text: str) -> dict:
     return {
         "rc": int(rc_m.group(1)) if rc_m else None,
         "state": st.group(1) if st else None,
-        "tail": [clean_line(l) for l in sections.get("TAIL", "").splitlines() if l.strip()][-REMOTE_TAIL_LINES:],
+        "tail": [clean_line(l) for l in quiet_lines(sections.get("TAIL", "")) if l.strip()][-REMOTE_TAIL_LINES:],
         "setup": int(setup_m.group(1)) if setup_m else 0,
         "total_line": sections.get("TOTAL", "").strip()[:300],
         "uu_line": sections.get("UU", "").strip()[:4000],
@@ -2618,6 +2957,7 @@ def act_packages(env: Env, state_dir: Path, assets: dict, job: dict, note) -> tu
     alias = env.alias_of(node["id"], node["ssh"])
     if env.active_units(alias):
         return "rejected", "이 서버에서 다른 패치 작업이 진행 중이라 시작하지 않았습니다"
+    _step(note, "prepare", "보류 업데이트를 조회하는 중(dnf 서버는 몇 분 걸립니다)")
     fresh = scan_node(node, env.runner, env.alias_of)
     if not fresh.get("scan_ok"):
         return "failed", "서버 조회에 실패해 시작하지 않았습니다"
@@ -2641,11 +2981,13 @@ def act_packages(env: Env, state_dir: Path, assets: dict, job: dict, note) -> tu
     _tail(note, [])
     tail_lines: list = []
     try:
-        tail = env.ssh(alias, "sudo -n tail -n %d %s" % (
-            LOG_LINES, shlex.quote("/var/log/secdash/patch-%s.log" % job["id"])), None, 60)
-        tail_lines = tail.splitlines()[-LOG_LINES:]
+        tail = env.ssh(alias, "sudo -n grep -avE %s %s | tail -n %d" % (
+            shlex.quote(LOG_NOISE), shlex.quote("/var/log/secdash/patch-%s.log" % job["id"]), LOG_LINES), None, 60)
+        tail_lines = quiet_lines(tail)[-LOG_LINES:]
         for line in tail_lines:
             note(line)
+        if not tail_lines:
+            note("원격 로그를 읽지 못했습니다")
     except Exception as exc:
         note("원격 로그를 읽지 못했습니다: " + type(exc).__name__)
     if how == "timeout":
@@ -2701,12 +3043,23 @@ def act_reboot(env: Env, state_dir: Path, assets: dict, job: dict, note) -> tupl
 def act_rescan(env: Env, state_dir: Path, assets: dict, job: dict, note) -> tuple:
     _step(note, "scan", "서버 패치 상태를 조회하는 중")
     rc_scan = cmd_scan(state_dir, assets, env.runner, env.alias_of, env.now, env.version_runner,
-                       lambda: refresh_verdicts(state_dir, env.nvd_http, env.now, env.sleep))
+                       lambda: refresh_verdicts(state_dir, env.nvd_http, env.now, env.sleep),
+                       progress=lambda name: _step(note, "scan", "서버 조회 중: %s" % name))
     _step(note, "images", "컨테이너 이미지를 조회하는 중")
-    rc_images = cmd_images(state_dir, assets, env.images_runner, env.alias_of, env.http, env.now)
-    note("패치 조회 종료 코드 %d, 이미지 조회 종료 코드 %d" % (rc_scan, rc_images))
-    if rc_scan == 0 and rc_images == 0:
+    rc_images = cmd_images(state_dir, assets, env.images_runner, env.alias_of, env.http, env.now,
+                           progress=lambda name: _step(note, "images", "컨테이너 조회 중: %s" % name))
+    _step(note, "packages", "설치 패키지를 조회하는 중")
+    try:
+        rc_packages = cmd_packages(state_dir, env.packages_runner, env.packages_platform, env.brew_finder,
+                                   lambda text: _step(note, "packages", text), env.now, env.brew_list_time)
+    except Exception as exc:  # 설치 패키지 조회가 실패해도 다른 조회 결과는 이미 파일에 있다.
+        print("[packages] 조회하지 못했습니다. %s" % safe_error(exc), file=sys.stderr, flush=True)
+        rc_packages = 1
+    note("패치 조회 종료 코드 %d, 이미지 조회 종료 코드 %d, 설치 패키지 조회 종료 코드 %d" % (rc_scan, rc_images, rc_packages))
+    if rc_scan == 0 and rc_images == 0 and rc_packages == 0:
         return "done", "전체 조회를 마쳤습니다"
+    if rc_scan == 0 and rc_images == 0:
+        return "warning", "설치 패키지 조회에 실패했습니다"
     return "warning", "일부 서버 조회에 실패했습니다"
 
 
@@ -2990,7 +3343,7 @@ def estimate_seconds(state_dir: Path, job: dict) -> int:
     if a in ("os_security", "os_all"):
         node = (read_json(state_dir / "patch.json").get("nodes") or {}).get(job.get("target")) or {}
         return PATCH_TIMEOUT_DNF if node.get("os") == "dnf" else PATCH_TIMEOUT
-    return {"rescan": 600, "reboot": 900}.get(a, 1500)
+    return {"rescan": 1800, "reboot": 900}.get(a, 1500)
 
 
 def refresh_after(env: Env, state_dir: Path, assets: dict, job: dict, note) -> None:
@@ -3042,6 +3395,11 @@ def cmd_jobs(state_dir: Path = STATE_DIR, assets: dict | None = None, env: Env |
     except TimeoutError as exc:
         print("[jobs] 요청을 받지 못했습니다: %s" % exc, file=sys.stderr, flush=True)
         return 1
+    try:  # 화면의 서버 연동 점검 요청을 하나 실행한다. 실패해도 작업 처리는 계속한다.
+        for line in run_setup_queue(state_dir, assets, env):
+            print(line, flush=True)
+    except Exception as exc:
+        print("[setup] 점검을 처리하지 못했습니다. %s" % safe_error(exc), file=sys.stderr, flush=True)
     try:  # 실행 잠금과 무관하게 켜져 있을 시간의 장비 버전을 읽는다. 실패해도 작업 처리는 계속한다.
         probe_versions(state_dir, assets, env.version_runner, env.now, respect_interval=True,
                        after_change=lambda: refresh_verdicts(state_dir, env.nvd_http, env.now, env.sleep))
@@ -3128,6 +3486,7 @@ SETUP_LABELS = {
     "alias": "접속 별칭", "key_file": "읽기 전용 키", "version": "장비 버전",
 }
 SETUP_MARKS = {"pass": "✓", "fail": "✗", "skip": "-", "na": "-"}
+WEB_SSH_OPTS = ["-o", "AddressFamily=inet", "-o", "StrictHostKeyChecking=yes"]
 SUDOERS_FILE = "/etc/sudoers.d/secdash-patch"
 PROBE_FORCED_COMMAND = ('command="cat /etc.defaults/VERSION",no-port-forwarding,no-X11-forwarding,'
                         'no-agent-forwarding,no-pty')
@@ -3252,9 +3611,11 @@ def setup_server_argv(o: dict, alias: str, use_alias: bool = False) -> list:
     """ssh 인자를 patchd의 실제 접속 방식에 맞춰 짠다. --key나 --port가 있으면 직접 붙고 없으면 별칭으로 붙는다.
 
     use_alias가 참이면 --key와 --port가 있어도 별칭으로 붙는다(별칭 점검용). LogLevel=ERROR는 서버 배너가
-    실패 분류를 흉내 내지 못하게 막는다.
+    실패 분류를 흉내 내지 못하게 막는다. o에 web이 있으면 IPv4로만 붙고 호스트 키를 엄격히 확인한다.
     """
     argv = ["ssh", *SSH_OPTS, "-o", "LogLevel=ERROR"]
+    if o.get("web"):
+        argv += WEB_SSH_OPTS
     if (o["key"] or o["port"]) and not use_alias:
         argv += ["-o", "IdentitiesOnly=yes"]
         if o["key"]:
@@ -3526,13 +3887,19 @@ def _finish(o: dict, mode: str, order: tuple, checks: dict, facts: dict, error: 
             "warnings": warnings, "existing": existing}
 
 
+def _by_web(o: dict, cli: str, web: str) -> str:
+    """o에 web이 있으면 화면 점검이라 화면 문구를 고르고 없으면 명령줄 문구를 고른다."""
+    return web if o.get("web") else cli
+
+
 def _connect_failure(o: dict, rc, stdout, stderr, checks: dict, advice: list, snippets: dict, nas_key=None) -> dict:
     """connect 실패를 분류해 점검과 안내와 조각에 반영하고 error 값을 돌려준다."""
     code, message = classify_setup_failure(rc, stdout, stderr)
     _log_unknown(o["ssh"], code, rc, stderr)
     checks["connect"] = _chk("fail", message)
     lines = {
-        "dns": ["--ssh의 주소 철자를 확인하고 이 호스트에서 그 이름이 풀리는지 확인하세요."],
+        "dns": [_by_web(o, "--ssh의 주소 철자를 확인하고 이 호스트에서 그 이름이 풀리는지 확인하세요.",
+                        "계정@주소의 주소 철자를 확인하고 이 호스트에서 그 이름이 풀리는지 확인하세요.")],
         "refused": ["서버에서 SSH 서비스가 켜져 있는지와 포트 번호를 확인하세요."],
         "timeout": ["방화벽과 클라우드 보안 목록과 서버 전원을 확인하세요."],
         "unknown": ["ssh -v %s 명령을 직접 실행해 오류를 확인하세요." % o["ssh"]],
@@ -3555,7 +3922,8 @@ def key_advice(o: dict, snippets: dict, nas_key=None) -> list:
             snippets["authorized_key"] = "%s %s" % (PROBE_FORCED_COMMAND, pub)
             return ["서버의 ~/.ssh/authorized_keys에 아래 한 줄을 넣으세요. 이 키는 VERSION 파일을 읽는 명령 하나만 실행할 수 있습니다."]
         snippets["keygen"] = 'ssh-keygen -t ed25519 -f %s -N "" -C secdash-nas-version' % _shell_path(nas_key)
-        return ["읽기 전용 키의 공개 키 파일을 읽지 못했습니다. 아래 명령으로 키를 만든 뒤 같은 명령을 다시 실행하세요."]
+        return ["읽기 전용 키의 공개 키 파일을 읽지 못했습니다. 아래 명령으로 키를 만든 뒤 %s" % _by_web(
+            o, "같은 명령을 다시 실행하세요.", "다시 점검하세요.")]
     if o["key"]:
         pub_path = o["key"] + ".pub"
         if os.path.isfile(pub_path):
@@ -3565,14 +3933,17 @@ def key_advice(o: dict, snippets: dict, nas_key=None) -> list:
             snippets["authorized_key"] = pub
             return ["공개 키가 서버에 등록되지 않았습니다. 아래 명령으로 등록하세요(서버에 한 번은 다른 방법으로 접속해야 합니다).",
                     "ssh-copy-id를 쓸 수 없으면 서버의 ~/.ssh/authorized_keys에 아래 줄을 한 줄로 추가하세요."]
-        return ["공개 키 파일(%s)이 없거나 형식이 맞지 않습니다. 다음 명령으로 만든 뒤 다시 실행하세요: ssh-keygen -y -f %s > %s"
-                % (pub_path, o["key"], pub_path)]
+        return ["공개 키 파일(%s)이 없거나 형식이 맞지 않습니다. 다음 명령으로 만든 뒤 %s: ssh-keygen -y -f %s > %s"
+                % (pub_path, _by_web(o, "다시 실행하세요", "다시 점검하세요"), o["key"], pub_path)]
     if os.path.isfile(os.path.expanduser("~/.ssh/patchd_%s" % o["id"])):
-        return ["~/.ssh/patchd_%s 키가 이미 있습니다. --key ~/.ssh/patchd_%s 옵션을 붙여 같은 명령을 다시 실행하세요."
-                % (o["id"], o["id"])]
+        return [_by_web(
+            o, "~/.ssh/patchd_%s 키가 이미 있습니다. --key ~/.ssh/patchd_%s 옵션을 붙여 같은 명령을 다시 실행하세요.",
+            "~/.ssh/patchd_%s 키가 이미 있습니다. '~/.ssh/patchd_%s 키로 접속'을 켜고 다시 점검하세요.")
+            % (o["id"], o["id"])]
     snippets["keygen"] = 'ssh-keygen -t ed25519 -f ~/.ssh/patchd_%s -N "" -C patchd-%s' % (o["id"], o["id"])
     return ["접속용 키가 없거나 서버에 등록되지 않았습니다. 아래 명령으로 키를 만들고 공개 키를 서버에 등록한 뒤 "
-            "--key ~/.ssh/patchd_%s 옵션을 붙여 같은 명령을 다시 실행하세요." % o["id"]]
+            + _by_web(o, "--key ~/.ssh/patchd_%s 옵션을 붙여 같은 명령을 다시 실행하세요.",
+                      "'~/.ssh/patchd_%s 키로 접속'을 켜고 다시 점검하세요.") % o["id"]]
 
 
 def _key_usable(runner, key: str, env: dict) -> bool:
@@ -3597,7 +3968,7 @@ def _alias_check(o: dict, alias: str, runner, env: dict, advice: list) -> dict:
             return _chk("pass", "별칭 %s 접속 확인" % alias)
     advice.append({"check": "alias", "lines": [
         "patchd가 쓰는 ~/.ssh/config의 Host %s 항목이 입력과 다릅니다. IdentityFile과 Port와 User를 위 Host 묶음과 같게 고친 뒤 "
-        "같은 명령을 다시 실행하세요." % alias]})
+        % alias + _by_web(o, "같은 명령을 다시 실행하세요.", "다시 점검하세요.")]})
     return _chk("fail", detail)
 
 
@@ -3618,10 +3989,12 @@ def _setup_server(o: dict, runner, alias_of, env: dict) -> tuple:
             error = {"code": "key_passphrase", "message": "cron에서 쓸 수 없는 키입니다"}
             advice.append({"check": "key_passphrase", "lines": [
                 "cron에는 ssh-agent가 없어 암호가 걸린 키로는 접속할 수 없습니다.",
-                "암호 없는 접속 전용 키를 새로 만들어 --key로 넘기세요(이 키는 관리 호스트 한 대에만 둡니다)."]})
+                _by_web(o, "암호 없는 접속 전용 키를 새로 만들어 --key로 넘기세요(이 키는 관리 호스트 한 대에만 둡니다).",
+                        "암호 없는 접속 전용 키를 새로 만들어 ~/.ssh/patchd_%s로 두고 '키로 접속'을 켜세요(이 키는 관리 호스트 한 대에만 둡니다)."
+                        % o["id"])]})
             checks["connect"] = _chk("skip", "키를 먼저 고쳐야 합니다")
     else:
-        checks["key_passphrase"] = _chk("na", "--key 없음")
+        checks["key_passphrase"] = _chk("na", _by_web(o, "--key 없음", "키 지정 없음"))
     parsed = None
     if usable:
         rc, out, err = runner(argv, SETUP_SCRIPT, SETUP_TIMEOUT, env)
@@ -3678,7 +4051,8 @@ def _setup_server(o: dict, runner, alias_of, env: dict) -> tuple:
             checks["alias"] = _chk("fail", "~/.ssh/config에 Host %s가 없거나 HostName이 다릅니다" % o["id"])
             advice.append({"check": "alias", "lines": [
                 "patchd는 키와 포트를 ~/.ssh/config의 별칭으로만 알 수 있습니다. 아래 Host 묶음을 ~/.ssh/config에 넣은 뒤 "
-                "같은 명령을 --key와 --port 없이 다시 실행하세요."]})
+                + _by_web(o, "같은 명령을 --key와 --port 없이 다시 실행하세요.",
+                          "'키로 접속'을 끄고 포트를 비워 다시 점검하세요.")]})
         else:
             checks["alias"] = _chk("pass", "별칭 없이 바로 접속: %s" % o["ssh"])
         snippets["assets"] = assets_snippet(o, parsed["pretty"])
@@ -3704,7 +4078,8 @@ def _setup_probe(o: dict, runner, env: dict, nas_key: str, environ: dict) -> tup
         checks["key_file"] = _chk("fail", "키 파일이 없습니다: %s" % _clean_text(nas_key, 400))
         snippets["keygen"] = 'ssh-keygen -t ed25519 -f %s -N "" -C secdash-nas-version' % _shell_path(nas_key)
         error = {"code": "key_file", "message": "읽기 전용 키 파일이 없습니다"}
-        advice.append({"check": "key_file", "lines": ["아래 명령으로 읽기 전용 키를 만든 뒤 같은 명령을 다시 실행하세요."]})
+        advice.append({"check": "key_file", "lines": [
+            "아래 명령으로 읽기 전용 키를 만든 뒤 " + _by_web(o, "같은 명령을 다시 실행하세요.", "다시 점검하세요.")]})
     elif not _key_usable(runner, nas_key, env):
         usable = False
         checks["key_file"] = _chk("fail", "cron에서 쓸 수 없는 키입니다(암호가 걸려 있거나 개인 키 파일이 아닙니다)")
@@ -3714,7 +4089,7 @@ def _setup_probe(o: dict, runner, env: dict, nas_key: str, environ: dict) -> tup
         checks["key_file"] = _chk("pass", _clean_text(nas_key, 400))
     if usable:
         argv = version_probe_argv(o["ssh"], nas_key, o.get("port"))
-        argv[1:1] = ["-o", "LogLevel=ERROR"]
+        argv[1:1] = ["-o", "LogLevel=ERROR"] + (WEB_SSH_OPTS if o.get("web") else [])
         rc, out, err = runner(argv, None, SETUP_PROBE_TIMEOUT, env)
         if rc != 0:
             error = _connect_failure(o, rc, out, err, checks, advice, snippets, nas_key)
@@ -3733,11 +4108,14 @@ def _setup_probe(o: dict, runner, env: dict, nas_key: str, environ: dict) -> tup
 
 
 def run_setup(o: dict, runner=setup_runner, alias_of=admin_alias, assets_loader=load_assets, environ: dict | None = None,
-              nas_key: str | None = None, extra_warnings: list | None = None) -> dict:
+              nas_key: str | None = None, extra_warnings: list | None = None, web: bool = False) -> dict:
     """검사를 마친 입력 o로 점검을 돌려 결과 하나를 돌려준다. 서버와 로컬 파일에는 쓰지 않는다.
 
     extra_warnings는 결과의 warnings 앞에 붙일 문구다(깨진 설정 파일 안내 등).
+    web이 참이면 화면 점검이다. ssh 인자에 IPv4 고정과 호스트 키 확인을 넣고 명령줄 옵션을 가리키는 문구를 화면 문구로 바꾼다.
     """
+    if web:
+        o = dict(o, web=True)
     extra = list(extra_warnings or [])
     src = os.environ if environ is None else environ
     env = setup_env(src)
@@ -3811,6 +4189,287 @@ def cmd_setup(args, runner=setup_runner, alias_of=admin_alias, assets_loader=loa
     return 0 if result["ok"] else 1
 
 
+# ---------------------------------------------------------------- 화면 서버 연동 점검(setup_check)
+# 화면 서버는 요청 파일만 쓴다. patchd가 요청을 setup.json의 항목으로 옮기고 매분 하나씩 run_setup으로 점검한다.
+# setup_check는 서버를 바꾸는 작업이 아니므로 ACTIONS(작업 큐의 동작 표)에 넣지 않는다.
+
+SETUP_TTL = 15 * 60
+SETUP_KEEP = 10
+SETUP_INPUT_MAX = 300
+SETUP_RUNNING_TTL = 15 * 60
+SETUP_RESOLVE_TIMEOUT = 10
+SETUP_REQ_KEYS = {"id", "action", "target", "ssh", "port", "mode", "key", "kind", "title", "email", "created"}
+SETUP_STATUS_WORDS = {"queued": "접수", "rejected": "거절", "expired": "만료"}
+SETUP_MSG_ADDRESS = "내부 주소나 루프백 주소는 점검할 수 없습니다"
+SETUP_MSG_BUSY = "다른 점검이 진행 중입니다"
+SETUP_MSG_DEAD = "점검 프로세스가 중단됐습니다"
+SETUP_MSG_INTERNAL = "내부 주소로 접속하게 됩니다"
+
+
+def web_host_blocked(host: str) -> bool:
+    """화면 점검이 붙을 수 없는 주소다. IPv4는 첫 칸이 0과 127이거나 224 이상이거나 링크로컬이고 이름은 localhost 계열이다."""
+    if SETUP_IPV4_RE.fullmatch(host):
+        first = int(host.split(".")[0])
+        return first in (0, 127) or first >= 224 or host.startswith("169.254.")
+    name = host.lower().rstrip(".")
+    return name == "localhost" or name.endswith(".localhost")
+
+
+def resolve_ipv4(name: str) -> list:
+    """이름을 IPv4 주소 문자열 목록으로 푼다. 풀리지 않으면 빈 목록이다."""
+    try:
+        infos = socket.getaddrinfo(name, None, socket.AF_INET)
+    except (OSError, UnicodeError):
+        return []
+    out: list = []
+    for info in infos:
+        addr = info[4][0]
+        if addr not in out:
+            out.append(addr)
+    return out
+
+
+def web_key_path(target: str) -> str:
+    return str(Path.home() / ".ssh" / ("patchd_" + target))
+
+
+def setup_input_view(data: dict, limit: int = SETUP_INPUT_MAX) -> dict:
+    """요청 파일의 입력을 setup.json에 담을 모양으로 고른다. 글은 제어 문자를 지우고 자르며 형식이 다르면 빈 값이다.
+
+    검사를 통과한 값(ssh 최대 286자)은 자르지 않는다. 자르면 다른 호스트를 점검하게 된다. 거절 항목만 limit을 줄여 자른다.
+    """
+    def text(v) -> str:
+        return clean_line(v)[:limit] if isinstance(v, str) else ""
+    port = data.get("port")
+    ok = isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
+    return {"target": text(data.get("target")), "ssh": text(data.get("ssh")), "port": port if ok else None,
+            "mode": text(data.get("mode")), "key": text(data.get("key")), "kind": text(data.get("kind")),
+            "title": text(data.get("title"))}
+
+
+WEB_OPTION_WORDS = (("--version-probe", "NAS 버전 읽기"), ("--id", "id"), ("--ssh", "계정@주소"), ("--key", "키"),
+                    ("--port", "포트"), ("--title", "이름"), ("--kind", "종류"))
+
+
+def web_input_error(exc: Exception) -> str:
+    """명령줄 입력 검사 문구의 옵션 이름을 화면 칸 이름으로 바꾼다. 키 파일이 없을 때는 화면에서 할 일을 알려 준다."""
+    text = str(exc)
+    if "일반 파일이 없습니다" in text:
+        return "~/.ssh/patchd_<id> 키 파일이 없습니다. 키를 만들거나 '키로 접속'을 끄고 다시 요청하세요"
+    for option, word in WEB_OPTION_WORDS:
+        text = text.replace(option, word)
+    return text
+
+
+def check_setup_request(data: dict, stem: str) -> str:
+    """setup_check 요청 파일의 형식과 주소와 입력을 검사한다. 통과하면 빈 문자열이고 아니면 고정된 거절 문구다."""
+    rid = data.get("id")
+    if not isinstance(rid, str) or not REQUEST_RE.match(rid) or rid != stem:
+        return REASONS["name"]
+    if set(data) - SETUP_REQ_KEYS:
+        return REASONS["format"]
+    created = data.get("created")
+    if isinstance(created, bool) or not isinstance(created, (int, float)) or not abs(created) < 1e12:
+        return REASONS["format"]
+    target, ssh, mode, key, kind = (data.get(k) for k in ("target", "ssh", "mode", "key", "kind"))
+    title = data.get("title", "")
+    if not all(isinstance(v, str) for v in (target, ssh, mode, key, kind, title)):
+        return REASONS["format"]
+    port = data.get("port")
+    if port is not None and (isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535):
+        return REASONS["format"]
+    if mode not in ("server", "version_probe") or key not in ("alias", "patchd") or kind not in ("server", "cloud"):
+        return REASONS["format"]
+    host = ssh.partition("@")[2]
+    probe = mode == "version_probe"
+    if probe and (not SETUP_IPV4_RE.fullmatch(host) or key != "alias" or kind != "server"):
+        return REASONS["format"]
+    if web_host_blocked(host):
+        return SETUP_MSG_ADDRESS
+    try:
+        validate_setup_input(target, ssh, web_key_path(target) if key == "patchd" else None, port, title or None, kind,
+                             "synology_dsm" if probe else None)
+    except SetupInputError as exc:
+        return web_input_error(exc)
+    return ""
+
+
+def ingest_setup_item(data: dict, stem: str, rid: str, t: float, items: list) -> dict:
+    """setup_check 요청 하나를 setup.json 항목으로 만든다. 통과는 queued이고 나머지는 거절 사유를 error에 담는다."""
+    error = check_setup_request(data, stem)
+    created = data.get("created")
+    ok_time = not isinstance(created, bool) and isinstance(created, (int, float)) and abs(created) < 1e12
+    requested = int(created) if ok_time else None
+    status = "queued"
+    if error:
+        status = "rejected"
+    elif t - requested > SETUP_TTL:
+        status, error = "expired", REASONS["expired"]
+    elif any(setup_item_busy(it, t) for it in items):
+        status, error = "rejected", SETUP_MSG_BUSY
+    email = data.get("email")
+    return {"id": rid, "status": status, "requested": requested, "created": int(t), "started": None,
+            "finished": None if status == "queued" else int(t),
+            "email": email if isinstance(email, str) and EMAIL_RE.match(email) else "",
+            "input": setup_input_view(data, SETUP_INPUT_MAX if status == "queued" else 80), "error": error or None,
+            "result": None}
+
+
+def _num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def setup_item_busy(it: dict, t: float) -> bool:
+    """화면(patch.py)과 같은 기준이다. 15분 안의 queued와 15분 안에 시작한 running만 바쁨으로 본다."""
+    if it.get("status") == "queued":
+        created = _num(it.get("created"))
+        return created is not None and t - created <= SETUP_TTL
+    if it.get("status") == "running":
+        started = _num(it.get("started"))
+        return started is not None and t - started <= SETUP_RUNNING_TTL
+    return False
+
+
+def load_setup_items(state_dir: Path) -> list:
+    """id가 문자열인 항목만 돌려준다. 손으로 고쳐 깨진 항목이 요청 받기와 점검을 멈추지 않게 한다."""
+    items = read_json(state_dir / "setup.json").get("items")
+    if not isinstance(items, list):
+        return []
+    return [i for i in items if isinstance(i, dict) and isinstance(i.get("id"), str)]
+
+
+def trim_setup_items(items: list) -> list:
+    """최신이 앞이다. 끝난 항목만 오래된 것부터 지워 SETUP_KEEP개로 줄인다(queued와 running은 지우지 않는다)."""
+    out = list(items)
+    i = len(out) - 1
+    while len(out) > SETUP_KEEP and i >= 0:
+        if out[i].get("status") not in ("queued", "running"):
+            del out[i]
+        i -= 1
+    return out
+
+
+def save_setup_items(state_dir: Path, items: list, t: float) -> None:
+    write_atomic(state_dir / "setup.json", {"updated": int(t), "items": trim_setup_items(items)})
+
+
+def update_setup_item(state_dir: Path, item_id: str, t: float, **fields) -> bool:
+    """상태 잠금 안에서 setup.json을 다시 읽어 id가 같은 항목을 고쳐 쓴다. 항목이 없으면 거짓이다."""
+    with state_lock(state_dir):
+        items = load_setup_items(state_dir)
+        found = False
+        for it in items:
+            if it.get("id") == item_id:
+                it.update(fields)
+                found = True
+        if found:
+            save_setup_items(state_dir, items, t)
+        return found
+
+
+def setup_targets(o: dict, env: Env) -> list:
+    """이 점검이 실제로 붙을 ssh 대상이다. 입력한 계정@주소와 patchd가 고르는 별칭(서버 점검만)이다."""
+    targets = [o["ssh"]]
+    if not o["probe"]:
+        try:
+            alias = env.alias_of(o["id"], o["ssh"])
+        except Exception:  # run_setup도 별칭 조회 실패는 무시한다.
+            alias = None
+        if alias == o["id"]:
+            targets.append(alias)
+    return targets
+
+
+def setup_target_blocked(o: dict, target: str, env: Env) -> bool:
+    """ssh -G가 알려 주는 실제 호스트가 내부 주소이거나 내부 주소로 풀리면 참이다."""
+    argv = ["ssh", "-G", *(["-p", str(o["port"])] if o["port"] else []), target]
+    rc, out, _err = env.setup_runner(argv, None, SETUP_RESOLVE_TIMEOUT, setup_env())
+    host = None
+    if rc == 0:
+        for line in (out or "").splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] == "hostname":
+                host = parts[1]
+                break
+    host = host or o["host"]  # ssh -G를 못 읽으면 입력한 호스트로 본다.
+    if web_host_blocked(host):
+        return True
+    if SETUP_IPV4_RE.fullmatch(host):
+        return False
+    return any(web_host_blocked(a) for a in env.resolve(host))
+
+
+def setup_options(item: dict) -> dict:
+    """저장된 입력으로 validate_setup_input을 다시 불러 점검 입력을 만든다. 어긋나면 SetupInputError다."""
+    inp = item["input"]
+    probe = inp.get("mode") == "version_probe"
+    key = web_key_path(inp["target"]) if inp.get("key") == "patchd" else None
+    return validate_setup_input(inp["target"], inp["ssh"], key, inp.get("port"), inp.get("title") or None,
+                                inp.get("kind", "server"), "synology_dsm" if probe else None)
+
+
+def run_setup_queue(state_dir: Path, assets: dict, env: Env) -> list:
+    """setup.json의 queued 점검을 하나 실행한다. 로그 줄 목록을 돌려준다."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    with open(state_dir / ".setup.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return []  # 다른 cron 프로세스가 점검 중이다.
+        return _setup_locked(state_dir, assets, env)
+
+
+def _setup_locked(state_dir: Path, assets: dict, env: Env) -> list:
+    lines: list = []
+    # 점검 잠금을 얻었으니 running으로 남은 항목은 죽은 프로세스의 것이다.
+    with state_lock(state_dir):
+        items = load_setup_items(state_dir)
+        dead = [it for it in items if it.get("status") == "running"]
+        for it in dead:
+            it.update(status="failed", finished=int(env.now()), error=SETUP_MSG_DEAD)
+        if dead:
+            save_setup_items(state_dir, items, env.now())
+    for it in dead:
+        lines.append("[setup] %s 중단된 점검으로 표시했습니다" % it.get("id"))
+    while True:
+        queued = [it for it in reversed(load_setup_items(state_dir)) if it.get("status") == "queued"]
+        if not queued:
+            return lines
+        item = queued[0]
+        t = env.now()
+        created = _num(item.get("created"))
+        if created is None or t - created > SETUP_TTL:
+            update_setup_item(state_dir, item["id"], t, status="expired", finished=int(t), error=REASONS["expired"])
+            lines.append("[setup] %s 만료돼 버렸습니다" % item["id"])
+            continue
+        break
+    rid = item["id"]
+    try:
+        o = setup_options(item)
+    except SetupInputError as exc:
+        update_setup_item(state_dir, rid, t, status="rejected", finished=int(t), error=web_input_error(exc))
+        return lines + ["[setup] %s 거절: %s" % (rid, exc)]
+    except Exception as exc:
+        update_setup_item(state_dir, rid, t, status="failed", finished=int(t), error=type(exc).__name__)
+        return lines + ["[setup] %s 입력을 읽지 못했습니다: %s" % (rid, type(exc).__name__)]
+    try:
+        blocked = any(setup_target_blocked(o, target, env) for target in setup_targets(o, env))
+    except Exception as exc:
+        update_setup_item(state_dir, rid, t, status="failed", finished=int(t), error=type(exc).__name__)
+        return lines + ["[setup] %s 주소를 확인하지 못했습니다: %s" % (rid, type(exc).__name__)]
+    if blocked:
+        update_setup_item(state_dir, rid, t, status="rejected", finished=int(t), error=SETUP_MSG_INTERNAL)
+        return lines + ["[setup] %s 거절: %s" % (rid, SETUP_MSG_INTERNAL)]
+    update_setup_item(state_dir, rid, t, status="running", started=int(env.now()))
+    try:
+        result = run_setup(o, env.setup_runner, env.alias_of, lambda: assets, web=True)
+    except Exception as exc:
+        update_setup_item(state_dir, rid, env.now(), status="failed", finished=int(env.now()), error=type(exc).__name__)
+        return lines + ["[setup] %s %s 실패: %s" % (rid, o["id"], type(exc).__name__)]
+    update_setup_item(state_dir, rid, env.now(), status="done", finished=int(env.now()), result=result)
+    return lines + ["[setup] %s %s %s" % (rid, o["id"], "통과" if result["ok"] else "고칠 것 있음")]
+
+
 # ---------------------------------------------------------------- 진입점
 
 def main(argv: list | None = None) -> int:
@@ -3820,8 +4479,9 @@ def main(argv: list | None = None) -> int:
     sub.add_parser("scan", help="서버 패치 상태 조회")
     kev = sub.add_parser("kev", help="CISA KEV 받기")
     kev.add_argument("--input", help="네트워크 대신 읽을 KEV JSON 파일")
-    sub.add_parser("run", help="scan, kev, images, notify를 차례로 실행")
+    sub.add_parser("run", help="scan, kev, images, packages, notify를 차례로 실행")
     sub.add_parser("images", help="컨테이너 이미지 갱신 여부 조회")
+    sub.add_parser("packages", help="관리 호스트(macOS)에 설치된 Homebrew와 macOS 업데이트 조회")
     sub.add_parser("approvals", help="텔레그램 승인 처리(재부팅)")
     sub.add_parser("jobs", help="화면 요청을 큐로 옮기고 하나씩 실행(매분)")
     nt = sub.add_parser("notify", help="알릴 일을 텔레그램으로 보내기")
@@ -3865,6 +4525,8 @@ def _dispatch(args, state_dir: Path, settings_warnings: list) -> int:
         return cmd_notify(state_dir, args.dry_run)
     if args.cmd == "images":
         return cmd_images(state_dir)
+    if args.cmd == "packages":
+        return cmd_packages(state_dir)
     if args.cmd == "jobs":
         return cmd_jobs(state_dir)
     if args.cmd == "setup":
@@ -3872,8 +4534,13 @@ def _dispatch(args, state_dir: Path, settings_warnings: list) -> int:
     rc_scan = cmd_scan(state_dir)
     rc_kev = cmd_kev(state_dir)
     rc_images = cmd_images(state_dir)
+    try:  # 설치 패키지 조회가 실패해도 알림은 보낸다.
+        rc_packages = cmd_packages(state_dir)
+    except Exception as exc:
+        print("[packages] 조회하지 못했습니다. %s" % safe_error(exc), file=sys.stderr, flush=True)
+        rc_packages = 1
     rc_notify = cmd_notify(state_dir)
-    return rc_scan or rc_kev or rc_images or rc_notify
+    return rc_scan or rc_kev or rc_images or rc_packages or rc_notify
 
 
 if __name__ == "__main__":

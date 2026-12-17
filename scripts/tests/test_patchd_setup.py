@@ -42,8 +42,11 @@ APT_SCAN = ("@@BEGIN kernel\n5.15.0-1\n@@BEGIN uptime\n2026-11-01 10:00:00\n@@BE
             "@@BEGIN uu_installed\ninstall ok installed\n@@END\n")
 DNF_SCAN = ("@@BEGIN kernel\n5.15.0\n@@BEGIN uptime\n2026-11-01 10:00:00\n@@BEGIN tz\n+0000\n@@BEGIN os\ndnf\n"
             "@@BEGIN auto_timers\ndnf-automatic-install.timer enabled\n@@BEGIN needs_restarting\nrc=0\n"
-            "@@BEGIN uptrack_uname\n@@MISSING\n@@BEGIN pending_security\n@@PRESENT\nCVE-1\nCVE-2\n@@END\n")
-DNF_SCAN_NO_SEC = DNF_SCAN.split("@@BEGIN pending_security")[0] + "@@END\n"
+            "@@BEGIN uptrack_uname\n@@MISSING\n@@BEGIN dnf_meta\nnow 1700000000\nrepo 1699990000 baseos\n"
+            "@@BEGIN dnf_security\nopenssl.x86_64 3.0.7-1.el9 baseos\nglibc.x86_64 2.34-1.el9 baseos\n@@RC 100\n"
+            "@@BEGIN dnf_all\nopenssl.x86_64 3.0.7-1.el9 baseos\nglibc.x86_64 2.34-1.el9 baseos\n"
+            "vim.x86_64 9.0-1.el9 appstream\n@@RC 100\n@@END\n")
+DNF_SCAN_NO_SEC = DNF_SCAN.split("@@BEGIN dnf_meta")[0] + "@@END\n"
 
 
 class FakeRunner:
@@ -342,7 +345,7 @@ class ServerRunTest(TmpTest):
         detail = {c["key"]: c["detail"] for c in r["checks"]}
         self.assertEqual(detail["pkg"], "dnf (Oracle Linux Server 9.4, aarch64)")
         self.assertEqual(detail["docker"], "컨테이너 2개")
-        self.assertEqual(detail["scan"], "보안 2, 일반 알 수 없음, 자동 업데이트 켜짐, 재부팅 필요 없음")
+        self.assertEqual(detail["scan"], "보안 2, 일반 1, 자동 업데이트 켜짐, 재부팅 필요 없음")
         self.assertIn('    title: "ARM 서버"', r["snippets"]["assets"])
         self.assertIn("    kind: cloud", r["snippets"]["assets"])
 

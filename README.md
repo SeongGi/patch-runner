@@ -10,6 +10,7 @@
 
 **조회**
 - SSH로 각 서버의 보류 중인 보안 업데이트와 일반 업데이트, 재부팅 필요 여부, 자동 업데이트 엔진(unattended-upgrades, dnf-automatic)의 상태를 읽습니다. 조회에는 읽기 전용 명령만 씁니다.
+- 관리 호스트가 macOS이면 설치된 Homebrew와 macOS의 업데이트 목록도 읽습니다. 화면은 목록과 터미널 명령만 보이고 설치하지 않습니다. Homebrew의 목록 파일이 36시간보다 오래됐으면 건수를 모르는 것으로 둡니다.
 - 컨테이너마다 레지스트리의 새 이미지가 있는지 digest로 비교합니다. 직접 빌드한 이미지, digest로 고정한 이미지, compose 밖에서 띄운 컨테이너는 이유와 함께 따로 표시하고 갱신 버튼을 주지 않습니다.
 - CISA KEV(실제 공격에 쓰인 취약점 목록)의 최근 항목을 받아 장비에 있는 소프트웨어와 맞춰 봅니다. Synology DSM은 장비 버전을 읽어 NVD의 수정 버전과 비교합니다.
 
@@ -131,6 +132,8 @@ python3 scripts/patch/patchd.py setup --id web1 --ssh deploy@203.0.113.21
 
 서버마다 2~3단계를 되풀이합니다.
 
+화면이 뜬 뒤에는 `/patch` 화면의 "서버 추가" 버튼으로도 같은 점검을 할 수 있습니다. 화면은 요청 파일만 남기고 cron의 `patchd.py jobs`가 `setup`과 같은 코드로 점검한 뒤 결과와 복사할 조각을 보여 줍니다. 화면에서는 루프백과 링크로컬 주소를 받지 않고 키는 `~/.ssh/patchd_<id>`만 고를 수 있습니다.
+
 ### 4. cron 등록
 
 ```sh
@@ -198,7 +201,8 @@ OAUTH2_PROXY_COOKIE_SECRET=<python3 -c 'import secrets; print(secrets.token_urls
 | `patchd.py scan` | 서버 패치 상태를 조회합니다 |
 | `patchd.py images` | 컨테이너 이미지의 새 버전을 조회합니다 |
 | `patchd.py kev` | CISA KEV를 받습니다 |
-| `patchd.py run` | scan, kev, images, notify를 차례로 합니다(매일 cron) |
+| `patchd.py packages` | 관리 호스트(macOS)에 설치된 Homebrew와 macOS 업데이트를 조회합니다 |
+| `patchd.py run` | scan, kev, images, packages, notify를 차례로 합니다(매일 cron) |
 | `patchd.py jobs` | 화면 요청을 큐로 옮기고 하나씩 실행합니다(매분 cron) |
 | `patchd.py approvals` | 재부팅 승인 파일을 처리합니다(5분마다 cron) |
 | `patchd.py notify [--dry-run]` | 알릴 일을 텔레그램으로 보냅니다 |

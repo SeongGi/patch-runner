@@ -1,6 +1,6 @@
 """패치 화면 서버. 로그인 게이트(oauth2-proxy 등) 뒤에서만 열린다.
 
-patchd가 쓴 상태 파일(patch.json, kev.json, images.json, jobs.json)을 읽어 화면에 보여 주고
+patchd가 쓴 상태 파일(patch.json, kev.json, images.json, packages.json, jobs.json)을 읽어 화면에 보여 주고
 버튼으로 들어온 패치 요청을 REQUEST_DIR에 요청 파일 하나로 남긴다. 실제 실행은 관리 호스트 cron의 patchd가 한다.
 이 서버는 SSH 키와 Docker 소켓을 갖지 않으며 표준 라이브러리만 쓴다.
 """
@@ -19,7 +19,7 @@ PREFIX = "/patch"
 PAGE = pathlib.Path(__file__).with_name("patch.html")
 MAX_BODY = 4096
 MAX_STATE_BYTES = 5_000_000
-ACTIONS = ("rescan", "os_security", "os_all", "reboot", "image_update", "vuln_ack", "vuln_unack")
+ACTIONS = ("rescan", "os_security", "os_all", "reboot", "image_update", "vuln_ack", "vuln_unack", "setup_check")
 IMAGE_OK = ("update_available", "up_to_date", "unknown", "rate_limited")
 CVE_RE = re.compile(r"^CVE-[0-9]{4}-[0-9]{4,}$")
 NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
@@ -27,6 +27,15 @@ REQUEST_FILE_RE = re.compile(r"^[0-9a-f]{12}\.json$")
 ACTIVE_JOB = ("queued", "running")
 VULN_ACTIONS = ("vuln_ack", "vuln_unack")
 REQUEST_MAX_AGE = 3600
+SETUP_KEYS = ("action", "target", "ssh", "port", "mode", "key", "kind", "title")
+SETUP_TARGET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}\Z")
+SETUP_USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}\Z")
+IPV4_RE = re.compile(r"^[0-9]{1,3}(\.[0-9]{1,3}){3}\Z")
+DNS_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,62}\Z")
+TITLE_BAD_CHARS = "\"\\#<>'`$"
+SETUP_QUEUED_TTL = 900
+SETUP_RUNNING_TTL = 900
+SETUP_STATUS_ITEMS = 5
 
 # 응답에 쓰는 문구는 아래 목록으로 정해 둔다. 안의 값(오류 내용 등)은 응답에 싣지 않는다.
 MSG_FORBIDDEN = "허용되지 않은 접근입니다."
@@ -45,6 +54,8 @@ MSG_CVE = "취약점을 찾을 수 없습니다."
 MSG_ACKED = "이미 조치함으로 표시되어 있습니다."
 MSG_NOT_ACKED = "조치함으로 표시되어 있지 않습니다."
 MSG_DUP = "같은 요청이 이미 대기 중이거나 실행 중입니다."
+MSG_ADDRESS = "내부 주소나 루프백 주소는 점검할 수 없습니다."
+MSG_SETUP_BUSY = "다른 서버 점검이 진행 중입니다. 끝난 뒤 다시 요청하세요."
 MSG_SAVE = "요청을 저장하지 못했습니다."
 MSG_NOT_FOUND = "찾을 수 없습니다."
 
@@ -174,6 +185,15 @@ def read_ui(cfg):
     return read_json(cfg.ui_config) or {}
 
 
+def setup_summary(cfg):
+    """setup.json에서 화면에 보낼 최근 점검 항목 5개만 골라 돌려준다. 파일이 없거나 깨졌으면 None이다."""
+    data = read_json(cfg.state_dir / "setup.json")
+    if data is None:
+        return None
+    items = data.get("items")
+    return {"updated": data.get("updated"), "items": items[:SETUP_STATUS_ITEMS] if isinstance(items, list) else []}
+
+
 def build_status(cfg, email):
     return {
         "now": int(time.time()),
@@ -181,12 +201,97 @@ def build_status(cfg, email):
         "patch": read_json(cfg.state_dir / "patch.json"),
         "kev": read_json(cfg.state_dir / "kev.json"),
         "images": read_json(cfg.state_dir / "images.json"),
+        "packages": read_json(cfg.state_dir / "packages.json"),
         "jobs": read_json(cfg.state_dir / "jobs.json"),
         "acks": read_json(cfg.state_dir / "vuln-acks.json"),
         "versions": read_json(cfg.state_dir / "versions.json"),
         "requests": pending_requests(cfg),
+        "setup": setup_summary(cfg),
         "ui": read_ui(cfg),
     }
+
+
+def parse_ipv4(host):
+    """점으로 나뉜 IPv4 문자열을 정수 네 칸으로 돌려준다. 모양이 다르거나 255를 넘는 칸이 있으면 None이다."""
+    if not IPV4_RE.match(host):
+        return None
+    texts = host.split(".")
+    # 앞자리 0(010.0.0.1)은 patchd가 거절하므로 여기서도 거절한다. 두 쪽 결과가 같아야 화면이 접수한 요청을 patchd가 받는다.
+    if any(str(int(p)) != p for p in texts):
+        return None
+    parts = [int(p) for p in texts]
+    return parts if all(p <= 255 for p in parts) else None
+
+
+def valid_dns_name(host):
+    """DNS 이름 모양을 검사한다. 마지막 라벨이 숫자뿐이면 IPv4 흉내이므로 거절한다."""
+    if len(host) > 253:
+        return False
+    labels = host.split(".")
+    return all(DNS_LABEL_RE.match(label) for label in labels) and not labels[-1].isdigit()
+
+
+def blocked_address(host, octets):
+    """내부 주소와 루프백 주소처럼 점검 대상이 될 수 없는 주소인지 본다."""
+    if octets is not None:
+        return octets[0] in (0, 127) or octets[0] >= 224 or (octets[0] == 169 and octets[1] == 254)
+    lowered = host.lower()
+    return lowered == "localhost" or lowered.endswith(".localhost")
+
+
+def validate_setup(payload):
+    """setup_check 요청을 검사한다. 통과하면 (None, 정리한 요청)을 돌려준다."""
+    if set(payload) - set(SETUP_KEYS):
+        return (400, MSG_FORMAT), None
+    values = {k: payload.get(k) for k in SETUP_KEYS}
+    target, ssh, port = values["target"], values["ssh"], values["port"]
+    mode, key, kind, title = values["mode"], values["key"], values["kind"], values["title"]
+    if not all(isinstance(v, str) for v in (target, ssh, mode, key, kind, title)):
+        return (400, MSG_FORMAT), None
+    if not SETUP_TARGET_RE.match(target):
+        return (400, MSG_FORMAT), None
+    if ssh.count("@") != 1:
+        return (400, MSG_FORMAT), None
+    user, host = ssh.split("@")
+    octets = parse_ipv4(host)
+    if not SETUP_USER_RE.match(user) or not (octets is not None or (not IPV4_RE.match(host) and valid_dns_name(host))):
+        return (400, MSG_FORMAT), None
+    if port is not None and not (type(port) is int and 1 <= port <= 65535):
+        return (400, MSG_FORMAT), None
+    if mode not in ("server", "version_probe") or key not in ("alias", "patchd") or kind not in ("server", "cloud"):
+        return (400, MSG_FORMAT), None
+    if mode == "version_probe" and (octets is None or key != "alias" or kind != "server"):
+        return (400, MSG_FORMAT), None
+    if len(title) > 40 or not title.isprintable() or any(c in TITLE_BAD_CHARS for c in title):
+        return (400, MSG_FORMAT), None
+    if blocked_address(host, octets):
+        return (400, MSG_ADDRESS), None
+    return None, {"action": "setup_check", "target": target, "ssh": ssh, "port": port, "mode": mode, "key": key, "kind": kind, "title": title}
+
+
+def number_or_none(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def setup_busy(cfg, now=None):
+    """다른 서버 점검이 진행 중인지 본다. 대상과 상관없이 점검은 하나씩만 받는다. 오래된 항목은 막지 않는다."""
+    if any(item["action"] == "setup_check" for item in pending_requests(cfg)):
+        return True
+    now = time.time() if now is None else now
+    data = read_json(cfg.state_dir / "setup.json")
+    items = (data or {}).get("items")
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("status") == "queued":
+            created = number_or_none(item.get("created"))
+            if created is not None and now - created <= SETUP_QUEUED_TTL:
+                return True
+        elif item.get("status") == "running":
+            started = number_or_none(item.get("started"))
+            if started is not None and now - started <= SETUP_RUNNING_TTL:
+                return True
+    return False
 
 
 def validate(payload, patch, images, kev=None, acks=None):
@@ -197,6 +302,8 @@ def validate(payload, patch, images, kev=None, acks=None):
     target = payload.get("target")
     if not isinstance(action, str) or action not in ACTIONS:
         return (400, MSG_ACTION), None
+    if action == "setup_check":
+        return validate_setup(payload)
     allowed_keys = {"action", "target"}
     if action == "image_update":
         allowed_keys |= {"project", "service"}
@@ -440,7 +547,11 @@ class Handler(BaseHTTPRequestHandler):
             if problem is not None:
                 self._error(problem[0], problem[1], "거절:검증")
                 return
-            if is_duplicate(clean, cfg, read_json(cfg.state_dir / "jobs.json")):
+            if clean["action"] == "setup_check":
+                if setup_busy(cfg):
+                    self._error(409, MSG_SETUP_BUSY, "거절:점검 중")
+                    return
+            elif is_duplicate(clean, cfg, read_json(cfg.state_dir / "jobs.json")):
                 self._error(409, MSG_DUP, "거절:중복")
                 return
             try:
