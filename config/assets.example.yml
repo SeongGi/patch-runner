@@ -52,10 +52,13 @@ nodes:
 # match의 낱말 가운데 하나가 KEV 항목의 제조사나 제품 이름에 대소문자 구분 없이 들어 있으면 "우리 시스템 해당"이다.
 # nodes는 그 제품이 도는 노드이며 표시용이다.
 # os_package: true는 배포판 패키지 업데이트로 고쳐지는 제품이라는 뜻이다.
+# images와 cpe는 컨테이너로 도는 제품에 함께 적는다. images는 이미지 저장소 이름이고 cpe는 NVD의 vendor:product다.
+# 컨테이너 이미지 태그의 버전을 NVD 영향 범위와 비교해 patched, vulnerable, unknown 판정을 붙인다. 둘 다 있어야 한다.
 software:
   - {name: "OpenSSH", match: ["openssh"], nodes: [web1, db1], os_package: true}
   - {name: "Linux Kernel", match: ["linux"], nodes: [web1, db1], os_package: true}
   - {name: "nginx", match: ["nginx"], nodes: [edge]}
+  - {name: "Grafana", match: ["grafana"], nodes: [web1], images: ["grafana/grafana", "grafana/grafana-oss", "grafana/grafana-enterprise"], cpe: "grafana:grafana"}
 
 # domains: 재부팅 전후에 응답을 비교할 공개 도메인이다.
 #   upstream  프록시가 넘겨 주는 대상(주소:포트)이다. 프록시를 거치지 않으면 비운다.

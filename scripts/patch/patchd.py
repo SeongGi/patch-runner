@@ -259,6 +259,10 @@ def _strip_comment(line: str) -> str:
     return line.split(" #", 1)[0].rstrip() if not line.lstrip().startswith("#") else ""
 
 
+SW_IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,199}$")
+SW_CPE_RE = re.compile(r"^[a-z0-9._-]+:[a-z0-9._-]+$")
+
+
 def _flow_list(text: str) -> list:
     text = text.strip()
     if not (text.startswith("[") and text.endswith("]")):
@@ -335,11 +339,16 @@ def parse_assets(text: str) -> dict:
             os_pkg = re.search(r"(?:^|,)\s*os_package:\s*(true|false)\b", body)
             if not name or not match:
                 continue
+            imgs = re.search(r"images:\s*(\[[^\]]*\])", body)
+            cpe = _pick(body, "cpe").lower()
             software.append({
                 "name": (name.group(1) or name.group(2) or "").strip(),
                 "match": [w.lower() for w in _flow_list(match.group(1)) if w],
                 "nodes": _flow_list(where.group(1)) if where else [],
                 "os_package": bool(os_pkg and os_pkg.group(1) == "true"),  # 배포판 패키지로 고쳐지는 제품이다.
+                # 컨테이너로 도는 제품의 이미지 저장소 이름과 NVD CPE(vendor:product)다. 형식이 틀린 값은 버린다.
+                "images": [i for i in (w.lower() for w in (_flow_list(imgs.group(1)) if imgs else [])) if SW_IMAGE_RE.match(i)],
+                "cpe": cpe if SW_CPE_RE.match(cpe) else "",
             })
         elif section == "domains":
             m = re.match(r"^\s*-\s*\{(.*)\}\s*$", line)
@@ -984,13 +993,22 @@ def nvd_http(url: str, timeout: int = NVD_TIMEOUT) -> tuple:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
     try:
         with opener.open(req, timeout=timeout) as resp:
-            return resp.status, resp.read(2_000_000)
+            return resp.status, resp.read(8_000_000)
     except urllib.error.HTTPError as exc:
         return exc.code, b""
 
 
-def fetch_nvd(cve: str, http=nvd_http) -> str:
-    """NVD에서 CVE의 영어 설명을 받는다. 보내는 값은 검증한 CVE id뿐이다."""
+NVD_CPE_MAX = 1000  # 제품별로 거르기 전 일치 목록의 상한이다. 넘기면 truncated로 표시하고 판정은 unknown이다.
+NVD_STR_MAX = 200
+NVD_BOUNDS = ("versionStartIncluding", "versionStartExcluding", "versionEndIncluding", "versionEndExcluding")
+
+
+def fetch_nvd_record(cve: str, http=nvd_http) -> dict:
+    """NVD에서 CVE의 영어 설명과 CPE 일치 목록을 받는다. 보내는 값은 검증한 CVE id뿐이다.
+
+    돌려주는 값은 {"description", "cpe": [...]}이고 목록이 넘치면 "truncated": True가 더해진다.
+    cpe 항목은 criteria 전체 문자열과 있는 version 경계만 담는다. 200자를 넘는 문자열이 있으면 "bad": True로 표시한다.
+    """
     if not CVE_RE.match(cve):
         raise ValueError("CVE 형식이 올바르지 않습니다")
     status, body = http(NVD_URL + cve)
@@ -998,43 +1016,98 @@ def fetch_nvd(cve: str, http=nvd_http) -> str:
         raise RuntimeError("NVD 응답 %d" % status)
     for v in json.loads(body.decode("utf-8")).get("vulnerabilities") or []:
         c = v.get("cve") if isinstance(v, dict) else None
-        if isinstance(c, dict) and c.get("id") == cve:
-            for d in c.get("descriptions") or []:
-                if isinstance(d, dict) and d.get("lang") == "en" and isinstance(d.get("value"), str) and d["value"].strip():
-                    return d["value"].strip()[:4000]
+        if not (isinstance(c, dict) and c.get("id") == cve):
+            continue
+        for d in c.get("descriptions") or []:
+            if isinstance(d, dict) and d.get("lang") == "en" and isinstance(d.get("value"), str) and d["value"].strip():
+                out = {"description": d["value"].strip()[:4000], "cpe": []}
+                _collect_cpe(c, out)
+                return out
     raise RuntimeError("NVD에 영어 설명이 없습니다")
 
 
+def _collect_cpe(cve_obj: dict, out: dict) -> None:
+    for conf in cve_obj.get("configurations") or []:
+        for node in (conf.get("nodes") or []) if isinstance(conf, dict) else []:
+            for m in (node.get("cpeMatch") or []) if isinstance(node, dict) else []:
+                if not isinstance(m, dict) or m.get("vulnerable") is not True or not isinstance(m.get("criteria"), str):
+                    continue
+                if len(out["cpe"]) >= NVD_CPE_MAX:
+                    out["truncated"] = True
+                    return
+                entry = {"criteria": m["criteria"][:NVD_STR_MAX]}
+                bad = len(m["criteria"]) > NVD_STR_MAX
+                for key in NVD_BOUNDS:
+                    if key in m:
+                        if isinstance(m[key], str) and len(m[key]) <= NVD_STR_MAX:
+                            entry[key] = m[key]
+                        else:
+                            bad = True
+                if bad:
+                    entry["bad"] = True
+                out["cpe"].append(entry)
+
+
+def fetch_nvd(cve: str, http=nvd_http) -> str:
+    """NVD에서 CVE의 영어 설명을 받는다. 보내는 값은 검증한 CVE id뿐이다."""
+    return fetch_nvd_record(cve, http)["description"]
+
+
+_nvd_last: list = [None]  # 마지막 NVD 요청 시각이다. 프로세스 안의 모든 NvdClient가 함께 쓴다.
+
+
+def nvd_rate_reset() -> None:
+    """마지막 요청 시각을 지운다. 테스트가 서로 영향을 주지 않게 setUp에서 부른다."""
+    _nvd_last[0] = None
+
+
 class NvdClient:
-    """NVD 설명을 state/nvd-cache.json에 7일 두고 쓴다. 요청 사이는 6초 띄우고 실패하면 옛 캐시를 쓴다."""
+    """NVD 설명과 CPE 범위를 state/nvd-cache.json에 7일 두고 쓴다. 요청 사이는 6초 띄우고 실패하면 옛 캐시를 쓴다."""
 
     def __init__(self, state_dir: Path, http=nvd_http, now=time.time, sleep=time.sleep):
         self.state_dir, self.http, self.now, self.sleep = state_dir, http, now, sleep
-        self.last = None
 
-    def description(self, cve: str) -> str | None:
+    def entry(self, cve: str, need_cpe: bool = True) -> dict | None:
+        """캐시 항목 {"description", "cpe"?, "truncated"?}를 돌려준다. 받지도 못하고 캐시도 없으면 None이다.
+
+        need_cpe이면 cpe 키가 없는 옛 항목은 7일 안이어도 한 번 다시 받는다. 받지 못하면 옛 항목을 그대로 돌려준다.
+        """
         cache = read_json(self.state_dir / "nvd-cache.json").get("cves")
         old = cache.get(cve) if isinstance(cache, dict) else None
         old = old if isinstance(old, dict) and isinstance(old.get("description"), str) else None
-        if old and self.now() - (old.get("fetched_at") or 0) < NVD_TTL:
-            return old["description"]
-        if self.last is not None and self.now() - self.last < NVD_INTERVAL:
-            self.sleep(NVD_INTERVAL - (self.now() - self.last))
+        has_cpe = bool(old) and isinstance(old.get("cpe"), list)
+        if old and self.now() - (old.get("fetched_at") or 0) < NVD_TTL and (has_cpe or not need_cpe):
+            return old
+        last = _nvd_last[0]
+        if last is not None and 0 <= self.now() - last < NVD_INTERVAL:  # 시계가 거꾸로 간 경우는 기다리지 않는다.
+            self.sleep(NVD_INTERVAL - (self.now() - last))
         try:
-            desc = fetch_nvd(cve, self.http)
+            rec = fetch_nvd_record(cve, self.http)
         except Exception as exc:
-            self.last = self.now()
+            _nvd_last[0] = self.now()
             print("[nvd] %s 설명을 받지 못했습니다 (%s)%s" % (cve, safe_error(exc), ", 캐시를 씁니다" if old else ""), flush=True)
-            return old["description"] if old else None
-        self.last = self.now()
+            return old
+        _nvd_last[0] = self.now()
         t = int(self.now())
+        new = dict(rec, fetched_at=t)
         with state_lock(self.state_dir):
             cur = read_json(self.state_dir / "nvd-cache.json").get("cves")
             cur = cur if isinstance(cur, dict) else {}
-            cur[cve] = {"fetched_at": t, "description": desc}
+            cur[cve] = new
             cur = {k: v for k, v in cur.items() if isinstance(v, dict) and t - (v.get("fetched_at") or 0) < NVD_KEEP}
             write_atomic(self.state_dir / "nvd-cache.json", {"cves": cur})
-        return desc
+        return new
+
+    def record(self, cve: str) -> tuple:
+        """(설명, CPE 일치 목록) 쌍이다. 목록을 알 수 없으면 둘째 값이 None이다."""
+        e = self.entry(cve, True)
+        if e is None:
+            return None, None
+        return e["description"], e["cpe"] if isinstance(e.get("cpe"), list) else None
+
+    def description(self, cve: str) -> str | None:
+        e = self.entry(cve, False)
+        return e["description"] if e else None
 
 
 DSM_VERSION_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)+)-([0-9]+)(?:-([0-9]+))?$")
@@ -1093,34 +1166,301 @@ def judge_dsm(device_version: str, fixed: list) -> tuple:
     return "unknown", "수정 갈래 사이의 버전이라 판단할 수 없음"
 
 
-def apply_verdicts(items: list, versions: dict, client: NvdClient) -> None:
-    """맞은 KEV 항목마다 버전을 읽은 노드의 판정(verdicts)을 붙인다. NVD는 그런 CVE에만 묻는다."""
+# ---------------------------------------------------------------- 컨테이너 버전 판정(NVD CPE 범위)
+
+TAG_VERSION_RE = re.compile(r"v?([0-9]+(?:\.[0-9]+){1,3})(.*)")
+CPE_NUMBER_RE = re.compile(r"[0-9]+(?:\.[0-9]+){0,3}")
+PLATFORM_SUFFIXES = ("-ubuntu", "-alpine", "-debian", "-slim")
+SECURITY_TAG_RE = re.compile(r"-security-[0-9]+(?:-(?:ubuntu|alpine|debian|slim))?")
+CONTAINER_BASIS = " (컨테이너 기준)"
+
+
+def tag_version(tag: str) -> tuple | None:
+    """이미지 태그를 (숫자 튜플, suffix)로 나눈다. 점이 하나도 없거나 버전으로 시작하지 않으면 None이다."""
+    m = TAG_VERSION_RE.fullmatch(tag or "")
+    if not m:
+        return None
+    return tuple(int(x) for x in m.group(1).split(".")), m.group(2)
+
+
+def suffix_kind(suffix: str) -> str:
+    """plain(릴리스나 플랫폼 표시)과 security(-security-NN)와 uncertain(그 밖)으로 나눈다."""
+    if suffix == "" or suffix in PLATFORM_SUFFIXES:
+        return "plain"
+    if SECURITY_TAG_RE.fullmatch(suffix):
+        return "security"
+    return "uncertain"
+
+
+def cpe_version(text) -> tuple | None:
+    """CPE의 경계 값이나 개별 버전을 숫자 튜플로 읽는다. 숫자와 점 말고 다른 글자가 있으면 None이다."""
+    if not isinstance(text, str) or not CPE_NUMBER_RE.fullmatch(text):
+        return None
+    return tuple(int(x) for x in text.split("."))
+
+
+def _cmp(a: tuple, b: tuple) -> int:
+    """짧은 쪽을 0으로 채워 비교한다."""
+    n = max(len(a), len(b))
+    a, b = a + (0,) * (n - len(a)), b + (0,) * (n - len(b))
+    return (a > b) - (a < b)
+
+
+def _parse_cpe_match(m: dict) -> dict:
+    """CPE 일치 항목 하나를 range(범위)와 indiv(개별 버전)와 bad(비교 불가) 가운데 하나로 풀어 둔다."""
+    crit = m.get("criteria")
+    if m.get("bad") or not isinstance(crit, str) or len(crit) > NVD_STR_MAX:
+        return {"kind": "bad"}
+    parts = re.split(r"(?<!\\):", crit)
+    if len(parts) < 7 or parts[6] not in ("-", "*"):
+        return {"kind": "bad"}
+    bounds: dict = {}
+    for key in NVD_BOUNDS:
+        if m.get(key) is not None:
+            t = cpe_version(m[key])
+            if t is None:
+                return {"kind": "bad"}
+            bounds[key] = t
+    if parts[5] in ("*", "-"):
+        return {"kind": "range", "bounds": bounds}
+    t = cpe_version(parts[5])
+    if t is None:
+        return {"kind": "bad"}
+    return {"kind": "indiv", "ver": t, "text": parts[5], "update": parts[6]}
+
+
+def _eval_item(item: dict, cv: tuple, kind: str) -> str:
+    """in(영향 범위 안)과 out과 unsure(비교 불가) 가운데 하나를 돌려준다."""
+    if item["kind"] == "bad":
+        return "unsure"
+    if item["kind"] == "indiv":
+        if _cmp(cv, item["ver"]) != 0:
+            return "out"
+        if kind == "plain":
+            return "in"
+        # 보안판은 개별 버전(update -)과 일치하지 않는다. 그 밖의 경우는 알 수 없다.
+        return "out" if kind == "security" and item["update"] == "-" else "unsure"
+    bounds = item["bounds"]
+    same = {k for k, t in bounds.items() if _cmp(cv, t) == 0}
+    if same and (kind == "uncertain" or (kind == "security" and same & {"versionEndIncluding", "versionStartExcluding"})):
+        return "unsure"
+    for key, t in bounds.items():
+        c = _cmp(cv, t)
+        if (key == "versionStartIncluding" and c < 0) or (key == "versionStartExcluding" and c <= 0) \
+                or (key == "versionEndIncluding" and c > 0) or (key == "versionEndExcluding" and c >= 0):
+            return "out"
+    return "in"
+
+
+def judge_cpe(version_text: str, matches: list, cpe: str, truncated: bool = False) -> tuple:
+    """컨테이너 이미지 태그를 NVD CPE 범위와 비교한다.
+
+    (state, reason, affected_max, info)를 돌려준다. info는 {"patched_by", "security_tag", "fix_base"}이고 fix_base는 branch_fix의 근거가 된 versionEndExcluding 값이다.
+    patched_by는 above_max(영향 최대 버전보다 높음)와 branch_fix(같은 갈래의 수정 기준 이상)와 None 가운데 하나다.
+    """
+    info = {"patched_by": None, "security_tag": False, "fix_base": ""}
+    if truncated:
+        return "unknown", "NVD 범위 목록이 너무 길어 일부만 받음", None, info
+    prefix = "cpe:2.3:a:%s:" % cpe.lower()
+    mine = [m for m in matches or [] if isinstance(m, dict) and m.get("vulnerable") is not False
+            and isinstance(m.get("criteria"), str) and m["criteria"].lower().startswith(prefix)]
+    if not mine:
+        if not matches:
+            return "unknown", "NVD가 아직 영향 버전을 정하지 않음", None, info
+        return "unknown", "NVD 범위에 이 제품이 없음", None, info
+    parsed = [_parse_cpe_match(m) for m in mine]
+    # 영향 최대 버전: 범위의 End 값과 개별 버전 가운데 최댓값이다.
+    cands: list = []
+    open_ended = has_end_excl = False
+    for it in parsed:
+        if it["kind"] == "indiv":
+            cands.append((it["ver"], it["text"], "individual"))
+        elif it["kind"] == "range":
+            ends = [(it["bounds"][k], k) for k in ("versionEndExcluding", "versionEndIncluding") if k in it["bounds"]]
+            open_ended = open_ended or not ends
+            for t, k in ends:
+                cands.append((t, ".".join(str(x) for x in t), "end_incl" if k == "versionEndIncluding" else "end_excl"))
+                has_end_excl = has_end_excl or k == "versionEndExcluding"
+    amax = amax_text = None
+    from_incl = False
+    for t, text, src in cands:
+        if amax is None or _cmp(t, amax) > 0:
+            amax, amax_text, from_incl = t, text, src == "end_incl"
+        elif _cmp(t, amax) == 0:
+            from_incl = from_incl or src == "end_incl"
+    tv = tag_version(version_text)
+    if tv is None:
+        return "unknown", "태그가 버전이 아님", amax_text, info
+    nums, suffix = tv
+    kind = suffix_kind(suffix)
+    info["security_tag"] = kind == "security"
+    if len(nums) < 3:
+        return "unknown", "움직이는 태그라 실제 버전을 알 수 없음", amax_text, info
+    results = [_eval_item(it, nums, kind) for it in parsed]
+    if "in" in results:
+        return "vulnerable", "NVD 영향 범위에 듦", amax_text, info
+    if "unsure" in results:
+        if any(it["kind"] == "bad" for it in parsed):
+            return "unknown", "NVD 범위 항목을 해석할 수 없음", amax_text, info
+        return "unknown", "태그 표기(%s)로는 NVD 경계 버전과 비교할 수 없음" % (suffix or version_text), amax_text, info
+    if kind == "uncertain":  # 범위 안이면 위에서 vulnerable로 끝났다. 사전 배포판은 수정 여부를 말할 수 없다.
+        return "unknown", "사전 배포판 태그라 판단할 수 없음", amax_text, info
+    if amax is not None and has_end_excl and not open_ended and not from_incl:
+        c = _cmp(nums, amax)
+        if c > 0 or (c == 0 and kind == "security"):
+            info["patched_by"] = "above_max"
+            return "patched", "NVD 영향 최대 버전 %s보다 높음" % amax_text, amax_text, info
+    branch = (nums + (0, 0))[:2]
+    in_branch = lambda t: (t + (0, 0))[:2] == branch
+    undecided = False  # 같은 갈래에 수정 기준이 있어도 수정 여부가 정해지지 않은 범위가 남은 경우다.
+    for it in parsed:
+        e = it["bounds"].get("versionEndExcluding") if it["kind"] == "range" else None
+        if e is None or not in_branch(e) or _cmp(nums, e) < 0:
+            continue
+        if (open_ended
+                or any(o["kind"] == "range" and "versionEndIncluding" in o["bounds"] and in_branch(o["bounds"]["versionEndIncluding"])
+                       and _cmp(o["bounds"]["versionEndIncluding"], e) >= 0 for o in parsed)
+                or any(o["kind"] == "indiv" and in_branch(o["ver"]) and _cmp(o["ver"], nums) > 0 for o in parsed)):
+            undecided = True
+            continue
+        info["patched_by"] = "branch_fix"
+        info["fix_base"] = ".".join(str(x) for x in e)  # 근거가 된 versionEndExcluding 값이다.
+        return "patched", "같은 갈래의 수정 기준 %s 이상" % info["fix_base"], amax_text, info
+    if undecided:
+        return "unknown", "같은 갈래에 수정 여부가 정해지지 않은 범위가 있음", amax_text, info
+    if amax is not None and _cmp(nums, amax) < 0:
+        return "unknown", "NVD 영향 범위 사이의 버전이라 판단할 수 없음", amax_text, info
+    return "unknown", "NVD 영향 범위만으로는 수정 여부를 알 수 없음", amax_text, info
+
+
+def split_image(image: str) -> tuple:
+    """컨테이너 이미지를 (정규화한 이름, 태그, digest 여부)로 나눈다.
+
+    태그는 마지막 /의 뒤쪽에 있는 :의 뒷부분이다(host:5000/x의 포트와 구분한다). 이름은 소문자로 바꾸고
+    앞의 docker.io/와 library/를 지운다.
+    """
+    name, sep, _ = image.partition("@")
+    tag = ""
+    if ":" in name.rsplit("/", 1)[-1]:
+        name, tag = name.rsplit(":", 1)
+    name = name.lower()
+    for pre in ("docker.io/", "library/"):
+        if name.startswith(pre):
+            name = name[len(pre):]
+    return name, tag, bool(sep)
+
+
+def _probes_of(hits: list) -> list:
+    """맞은 software 항목 가운데 images와 cpe가 모두 있는 것을 probes 모양으로 만든다."""
+    out: list = []
+    for sw in hits:
+        imgs = [i for i in sw.get("images") or [] if isinstance(i, str) and i]
+        cpe = sw.get("cpe")
+        if imgs and isinstance(cpe, str) and cpe:
+            out.append({"software": str(sw.get("name", ""))[:NAME_MAX], "images": imgs, "cpe": cpe,
+                        "nodes": [n for n in sw.get("nodes") or [] if isinstance(n, str) and NODE_ID_RE.match(n)]})
+    return out
+
+
+def container_node_verdicts(it: dict, client: NvdClient, images: dict, software: list, skip=()) -> dict:
+    """KEV 항목 하나의 노드별 컨테이너 판정을 만든다. images.json에서 scan_ok가 true인 노드만 본다."""
+    probes = _probes_of(matched_software(it.get("vendor", ""), it.get("product", ""), software))
+    out: dict = {}
+    rec = [False, None]  # NVD는 맞는 컨테이너가 있을 때 한 번만 묻는다.
+    for n in it.get("nodes") or []:
+        nd = images.get(n)
+        if n in skip or not (isinstance(nd, dict) and nd.get("scan_ok") is True):
+            continue
+        mine = [p for p in probes if n in p["nodes"]]
+        rows: list = []
+        for c in nd.get("containers") or []:
+            if not isinstance(c, dict) or not isinstance(c.get("image"), str):
+                continue
+            name, tag, has_digest = split_image(c["image"])
+            probe = next((p for p in mine if name in {split_image(i)[0] for i in p["images"]}), None)
+            if probe is None:
+                continue
+            if not rec[0]:
+                rec[0], rec[1] = True, client.entry(it["cve"], True)
+            entry = rec[1]
+            tv = tag_version(tag)
+            version_text = "" if has_digest else tag
+            if not entry or not isinstance(entry.get("cpe"), list):
+                state, reason, amax, info = "unknown", "NVD 범위를 받지 못함", None, {"patched_by": None, "security_tag": False, "fix_base": ""}
+            else:
+                state, reason, amax, info = judge_cpe(version_text, entry["cpe"], probe["cpe"], bool(entry.get("truncated")))
+            if state in ("patched", "vulnerable"):
+                reason += CONTAINER_BASIS
+            rows.append({"name": str(c.get("name", "")), "project": str(c.get("project", "")),
+                         "service": str(c.get("service", "")), "image": c["image"], "version": version_text,
+                         "state": state, "pinned": bool(tv and len(tv[0]) == 3 and not has_digest),
+                         "fix": None, "reason": reason, "affected_max": amax, "patched_by": info["patched_by"],
+                         "security_tag": info["security_tag"], "product": probe["software"],
+                         "fix_base": info["fix_base"]})
+        if not rows:
+            continue
+        states = [r["state"] for r in rows]
+        state = "vulnerable" if "vulnerable" in states else ("patched" if all(s == "patched" for s in states) else "unknown")
+        rep = next((r for r in rows if r["state"] == state), rows[0]) if state != "patched" else rows[0]
+        out[n] = {"state": state, "source": "container", "product": rep["product"], "version": rep["version"],
+                  "fixed": [rep["fix_base"]] if state == "patched" and rep["patched_by"] == "branch_fix" else [],
+                  "read_at": nd.get("scanned_at"), "reason": rep["reason"],
+                  "affected_max": rep["affected_max"], "patched_by": rep["patched_by"] if state == "patched" else None,
+                  "security_tag": rep["security_tag"],
+                  "containers": [{k: v for k, v in r.items() if k not in ("product", "fix_base")} for r in rows]}
+    return out
+
+
+def apply_verdicts(items: list, versions: dict, client: NvdClient, images: dict | None = None,
+                   software: list | None = None) -> None:
+    """맞은 KEV 항목마다 버전을 읽은 노드의 판정(verdicts)을 붙인다. NVD는 그런 CVE에만 묻는다.
+
+    DSM 판정이 먼저 돈다. 그 뒤 images(images.json의 nodes)와 software가 있으면 컨테이너 판정을 더한다.
+    컨테이너 경로는 항목 단위로 예외를 가둬 DSM 판정을 지우지 않는다.
+    """
     for it in items:
         it["verdicts"] = {}
         if not it.get("matched"):
             continue
         read = [n for n in it.get("nodes") or []
                 if isinstance(versions.get(n), dict) and versions[n].get("version") and versions[n].get("kind") in PROBE_KINDS]
-        if not read:
+        if read:
+            desc = client.description(it["cve"])
+            fixed = dsm_fixed_versions(desc or "")
+            for n in read:
+                v = versions[n]
+                state, reason = judge_dsm(v["version"], fixed) if desc else ("unknown", "NVD 설명을 받지 못함")
+                it["verdicts"][n] = {"state": state, "version": v["version"], "fixed": fixed,
+                                     "read_at": v.get("read_at"), "reason": reason}
+        if not images or not software:
             continue
-        desc = client.description(it["cve"])
-        fixed = dsm_fixed_versions(desc or "")
-        for n in read:
-            v = versions[n]
-            state, reason = judge_dsm(v["version"], fixed) if desc else ("unknown", "NVD 설명을 받지 못함")
-            it["verdicts"][n] = {"state": state, "version": v["version"], "fixed": fixed,
-                                 "read_at": v.get("read_at"), "reason": reason}
+        try:
+            it["verdicts"].update(container_node_verdicts(it, client, images, software, skip=set(it["verdicts"])))
+        except Exception as exc:
+            print("[verdict] %s 컨테이너 판정을 붙이지 못했습니다. %s" % (it.get("cve"), safe_error(exc)), file=sys.stderr, flush=True)
 
 
-def refresh_verdicts(state_dir: Path, http=nvd_http, now=time.time, sleep=time.sleep) -> None:
-    """장비 버전이 바뀌었을 때 받아 둔 kev.json의 판정만 다시 계산한다(KEV 목록은 다시 받지 않는다)."""
+def refresh_verdicts(state_dir: Path, software: list | None = None, http=nvd_http, now=time.time,
+                     sleep=time.sleep) -> None:
+    """장비 버전이나 컨테이너 조회 결과가 바뀌었을 때 받아 둔 kev.json의 판정만 다시 계산한다(KEV 목록은 다시 받지 않는다).
+
+    NVD 조회는 잠금 밖에서 하고 쓰기 직전에 잠금 안에서 kev.json을 다시 읽어 cve별 verdicts만 바꿔 쓴다.
+    """
     data = read_json(state_dir / "kev.json")
     if not isinstance(data.get("items"), list):
         return
-    items = [i for i in data["items"] if isinstance(i, dict)]
-    apply_verdicts(items, read_json(state_dir / "versions.json").get("nodes") or {}, NvdClient(state_dir, http, now, sleep))
+    items = [dict(i) for i in data["items"] if isinstance(i, dict)]
+    apply_verdicts(items, read_json(state_dir / "versions.json").get("nodes") or {}, NvdClient(state_dir, http, now, sleep),
+                   read_json(state_dir / "images.json").get("nodes") or {}, software)
+    fresh = {i.get("cve"): i["verdicts"] for i in items}
     with state_lock(state_dir):
-        write_atomic(state_dir / "kev.json", dict(data, items=items))
+        cur = read_json(state_dir / "kev.json")
+        if not isinstance(cur.get("items"), list):
+            return
+        for i in cur["items"]:
+            if isinstance(i, dict) and i.get("cve") in fresh:
+                i["verdicts"] = fresh[i["cve"]]
+        write_atomic(state_dir / "kev.json", cur)
 
 
 def fetch_kev(url: str = KEV_URL, timeout: int = KEV_TIMEOUT) -> dict:
@@ -1155,7 +1495,7 @@ def build_kev(catalog: dict, software: list, today: datetime, days: int = KEV_DA
         name = " ".join(str(v.get("vulnerabilityName") or "").split())[:NAME_MAX]
         hits = matched_software(vendor, product, software)
         items.append({"cve": cve, "vendor": vendor, "product": product, "name": name,
-                      "added": added, "matched": bool(hits),
+                      "added": added, "matched": bool(hits), "probes": _probes_of(hits),
                       "os_package": any(sw.get("os_package") for sw in hits),
                       "nodes": sorted({n for sw in hits for n in sw.get("nodes") or [] if NODE_ID_RE.match(n)}),
                       "software": sorted({sw.get("name", "")[:NAME_MAX] for sw in hits})})
@@ -1182,7 +1522,8 @@ def cmd_kev(state_dir: Path = STATE_DIR, input_path: str | None = None, assets: 
     items = build_kev(catalog, assets["software"], today)
     try:
         apply_verdicts(items, read_json(state_dir / "versions.json").get("nodes") or {},
-                       NvdClient(state_dir, nvd, now, sleep))
+                       NvdClient(state_dir, nvd, now, sleep), read_json(state_dir / "images.json").get("nodes") or {},
+                       assets["software"])
     except Exception as exc:  # 판정을 못 붙여도 KEV 목록은 쓴다.
         print("[kev] 장비 버전 판정을 붙이지 못했습니다. %s" % safe_error(exc), file=sys.stderr, flush=True)
         for it in items:
@@ -1996,7 +2337,8 @@ def images_nodes(assets: dict) -> list:
 
 
 def cmd_images(state_dir: Path = STATE_DIR, assets: dict | None = None, images_runner=run_images_script,
-               alias_of=admin_alias, http=registry_http, now=time.time, progress=None) -> int:
+               alias_of=admin_alias, http=registry_http, now=time.time, progress=None, nvd=nvd_http,
+               sleep=time.sleep) -> int:
     assets = assets if assets is not None else load_assets()
     lookup = make_lookup(http)
     t0 = now()
@@ -2019,6 +2361,10 @@ def cmd_images(state_dir: Path = STATE_DIR, assets: dict | None = None, images_r
             node_id, pub["scan_ok"], len(pub["containers"]), counts or "", time.time() - started,
             " 오류: " + pub["error"] if pub["error"] else ""), flush=True)
     merge_nodes(state_dir, "images.json", nodes, t0, now)
+    try:  # 컨테이너 이미지 버전이 바뀌었을 수 있어 KEV 판정을 다시 계산한다. 실패해도 조회 결과에는 영향이 없다.
+        refresh_verdicts(state_dir, assets.get("software") or [], nvd, now, sleep)
+    except Exception as exc:
+        print("[verdict] 컨테이너 판정을 다시 계산하지 못했습니다. %s" % safe_error(exc), file=sys.stderr, flush=True)
     return 0 if all(n["scan_ok"] for n in nodes.values()) else 1
 
 
@@ -3043,11 +3389,12 @@ def act_reboot(env: Env, state_dir: Path, assets: dict, job: dict, note) -> tupl
 def act_rescan(env: Env, state_dir: Path, assets: dict, job: dict, note) -> tuple:
     _step(note, "scan", "서버 패치 상태를 조회하는 중")
     rc_scan = cmd_scan(state_dir, assets, env.runner, env.alias_of, env.now, env.version_runner,
-                       lambda: refresh_verdicts(state_dir, env.nvd_http, env.now, env.sleep),
+                       lambda: refresh_verdicts(state_dir, assets.get("software") or [], env.nvd_http, env.now, env.sleep),
                        progress=lambda name: _step(note, "scan", "서버 조회 중: %s" % name))
     _step(note, "images", "컨테이너 이미지를 조회하는 중")
     rc_images = cmd_images(state_dir, assets, env.images_runner, env.alias_of, env.http, env.now,
-                           progress=lambda name: _step(note, "images", "컨테이너 조회 중: %s" % name))
+                           progress=lambda name: _step(note, "images", "컨테이너 조회 중: %s" % name),
+                           nvd=env.nvd_http, sleep=env.sleep)
     _step(note, "packages", "설치 패키지를 조회하는 중")
     try:
         rc_packages = cmd_packages(state_dir, env.packages_runner, env.packages_platform, env.brew_finder,
@@ -3355,6 +3702,10 @@ def refresh_after(env: Env, state_dir: Path, assets: dict, job: dict, note) -> N
             rescan_node(state_dir, node, env.runner, env.alias_of, env.now)
     elif a == "image_update":
         rescan_images_node(state_dir, job["target"], assets, env.images_runner, env.alias_of, env.http, env.now)
+        try:  # 갱신한 컨테이너의 버전으로 KEV 판정을 다시 계산한다. 실패해도 조회 결과에는 영향이 없다.
+            refresh_verdicts(state_dir, assets.get("software") or [], env.nvd_http, env.now, env.sleep)
+        except Exception as exc:
+            print("[verdict] 컨테이너 판정을 다시 계산하지 못했습니다. %s" % safe_error(exc), file=sys.stderr, flush=True)
 
 
 def run_job(env: Env, state_dir: Path, assets: dict, job: dict) -> None:
@@ -3402,7 +3753,8 @@ def cmd_jobs(state_dir: Path = STATE_DIR, assets: dict | None = None, env: Env |
         print("[setup] 점검을 처리하지 못했습니다. %s" % safe_error(exc), file=sys.stderr, flush=True)
     try:  # 실행 잠금과 무관하게 켜져 있을 시간의 장비 버전을 읽는다. 실패해도 작업 처리는 계속한다.
         probe_versions(state_dir, assets, env.version_runner, env.now, respect_interval=True,
-                       after_change=lambda: refresh_verdicts(state_dir, env.nvd_http, env.now, env.sleep))
+                       after_change=lambda: refresh_verdicts(state_dir, assets.get("software") or [], env.nvd_http,
+                                                             env.now, env.sleep))
     except Exception as exc:
         print("[version] 버전을 읽지 못했습니다. %s" % safe_error(exc), file=sys.stderr, flush=True)
     with open(state_dir / ".actions.lock", "w") as lock:

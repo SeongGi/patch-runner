@@ -177,7 +177,7 @@ OAUTH2_PROXY_COOKIE_SECRET=<python3 -c 'import secrets; print(secrets.token_urls
 
 ## 설정
 
-**`config/assets.yml`**: 장비 목록입니다. 노드마다 `id`, `ssh`(계정@주소)를 적고 필요하면 켜지는 시간(`schedule`)과 장비 버전 읽기(`version_probe`)를 적습니다. `software`는 KEV 항목과 맞춰 볼 제품 이름이고 `domains`는 갱신 뒤 응답을 확인할 도메인입니다. 예시 파일의 주석을 보십시오.
+**`config/assets.yml`**: 장비 목록입니다. 노드마다 `id`, `ssh`(계정@주소)를 적고 필요하면 켜지는 시간(`schedule`)과 장비 버전 읽기(`version_probe`)를 적습니다. `software`는 KEV 항목과 맞춰 볼 제품 이름입니다. 컨테이너로 도는 제품에는 `images`(이미지 저장소 이름 목록)와 `cpe`(NVD의 `vendor:product`)를 함께 적으면 이미지 태그의 버전을 NVD 영향 범위와 비교해 patched, vulnerable, unknown으로 판정합니다. 그리고 `domains`는 갱신 뒤 응답을 확인할 도메인입니다. 예시 파일의 주석을 보십시오.
 
 **`config/patchd.json`** (선택)
 

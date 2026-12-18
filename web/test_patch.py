@@ -959,7 +959,7 @@ class N {
   replaceChildren(...k) { this.kids = []; this.append(...k); }
   setAttribute(k, v) { this.attrs[k] = v; }
   removeAttribute(k) { delete this.attrs[k]; }
-  addEventListener() {}
+  addEventListener(t, f) { (this.handlers = this.handlers || {})[t] = f; }
   get childNodes() { return this.kids; }
   get textContent() { return this.kids.map((k) => (k.text !== undefined ? k.text : k.textContent)).join(' '); }
   set textContent(v) { this.kids = [{ text: String(v) }]; }
@@ -983,6 +983,22 @@ const fetch = (url, opt) => {
 const ctx = vm.createContext({ document, window: {}, fetch, localStorage, console, setTimeout, clearTimeout, Date, Math, JSON, Object, Array, Number, String, Set, Promise });
 const probe = `
 function walk(n, f) { if (n && n.tag) { f(n); n.kids.forEach((k) => walk(k, f)); } }
+function vulnButtons(card) {
+  const out = [];
+  walk(card, (n) => { if (String(n.className) === 'vitem') walk(n, (b) => { if (b.tag === 'button') out.push(b); }); });
+  return out;
+}
+async function click(state, id, text) {
+  st = state;
+  const m = buildDevices().find((x) => x.id === id);
+  const b = vulnButtons(deviceCard(m)).find((x) => x.textContent === text);
+  if (!b || b.disabled === true) return { found: !!b, clicked: false };
+  askConfirm = async () => true;
+  load = async () => {};
+  render = () => {};
+  await b.handlers.click();
+  return { found: true, clicked: true };
+}
 function probe(state) {
   st = state;
   const devs = buildDevices();
@@ -995,7 +1011,10 @@ function probe(state) {
     walk(card, (n) => { tags.add(n.tag); String(n.className).split(' ').forEach((c) => classes.add(c)); });
     return { id: m.id, level: m.level, reason: levelReason(m), vulns: m.vulnInfo.map((v) => v.state), base: m.baseUpdates.length,
       images: m.imageUpdates.length, text: card.textContent, tags: [...tags], classes: [...classes],
-      buttons: (() => { let c = 0; walk(card, (n) => { if (n.tag === 'button') c += 1; }); return c; })() };
+      buttons: (() => { let c = 0; walk(card, (n) => { if (n.tag === 'button') c += 1; }); return c; })(),
+      buttonTexts: (() => { const t = []; walk(card, (n) => { if (n.tag === 'button') t.push(n.textContent); }); return t; })(),
+      links: (() => { const t = []; walk(card, (n) => { if (n.tag === 'a') t.push(n.href); }); return t; })(),
+      vulnButtons: vulnButtons(card).map((b) => ({ text: b.textContent, disabled: b.disabled === true, title: b.title ?? '' })) };
   }) };
 }
 function ask2(action, target, ctx) { return describe(action, target, ctx); }
@@ -1020,10 +1039,11 @@ async function flow(state, id, bulkMode, agree) {
 }
 function sendAll(state, id) { const b = bulk(state, id); return sendBulk(id, b.targets); }
 `;
-vm.runInContext(script + '\n' + probe + '\nglobalThis.probe = probe; globalThis.ask2 = ask2; globalThis.stale = stale; globalThis.bulk = bulk; globalThis.pickTheme = pickTheme; globalThis.sendAll = sendAll; globalThis.flow = flow; globalThis.setNow = (v) => { st = v; };\n', ctx);
+vm.runInContext(script + '\n' + probe + '\nglobalThis.probe = probe; globalThis.click = click; globalThis.ask2 = ask2; globalThis.stale = stale; globalThis.bulk = bulk; globalThis.pickTheme = pickTheme; globalThis.sendAll = sendAll; globalThis.flow = flow; globalThis.setNow = (v) => { st = v; };\n', ctx);
 (async () => {
 const out = [];
 for (const c of input) out.push(await (async () => {
+  if (c.kind === 'click') { net.replies = [201]; net.sent = []; const r = await ctx.click(c.state, c.id, c.text); return { ...r, sent: net.sent }; }
   if (c.kind === 'bulk') return ctx.bulk(c.state, c.id, c.busy);
   if (c.kind === 'theme') return ctx.pickTheme(c.value);
   if (c.kind === 'flow') { net.replies = [...c.replies]; net.sent = []; const r = await ctx.flow(c.state, c.id, c.bulk, c.agree); return { ...r, sent: net.sent.length }; }
@@ -1089,6 +1109,254 @@ class PageBehaviorTest(unittest.TestCase):
 
     def patch_of(self, **nodes):
         return {"generated_at": 1_800_000_000 - 60, "nodes": nodes}
+
+    # 컨테이너 판정(patchd container_node_verdicts가 kev 항목의 verdicts[노드]에 붙이는 값)으로 만든 화면 시험용 자료다.
+    # 이유 문구는 백엔드가 바꿀 수 있어 시험은 화면 분기를 본다. 문구는 일부만 확인한다.
+    def cverdict(self, state="patched", version="13.0.2", pinned=True, reason="", patched_by=None, security_tag=False,
+                 affected_max="12.0.0", fixed=None, project="secdash", service="grafana", image=None, **over):
+        image = image or "grafana/grafana-oss:%s" % version
+        if state == "patched" and patched_by is None:
+            patched_by = "above_max"
+        row = {"name": "secdash-grafana-1", "project": project, "service": service, "image": image, "version": version, "state": state,
+               "pinned": pinned, "fix": None, "reason": reason, "affected_max": affected_max, "patched_by": patched_by,
+               "security_tag": security_tag}
+        v = {"state": state, "source": "container", "product": "Grafana", "version": version,
+             "fixed": list(fixed or []), "read_at": 1_800_000_000 - 60, "reason": reason, "affected_max": affected_max,
+             "patched_by": patched_by if state == "patched" else None, "security_tag": security_tag, "containers": [row]}
+        v.update(over)
+        return v
+
+    def gkev(self, verdict, name="Grafana Open Redirect and Cross-site Scripting (XSS) Vulnerability", node="hub1"):
+        item = {"cve": "CVE-2025-4123", "matched": True, "nodes": [node], "software": ["Grafana"], "os_package": False,
+                "vendor": "Grafana Labs", "product": "Grafana", "name": name, "added": "2026-01-01"}
+        if verdict is not None:
+            item["verdicts"] = {node: verdict}
+        return {"items": [item]}
+
+    def gimages(self, image="grafana/grafana-oss:13.0.2", status="up_to_date"):
+        c = ctr("secdash-grafana-1", image, status)
+        c.update({"project": "secdash", "service": "grafana"})
+        return {"nodes": {"hub1": image_node(c)}}
+
+    def mac_state(self, verdict, image="grafana/grafana-oss:13.0.2", status="up_to_date", **over):
+        kw = {"images": self.gimages(image, status), "kev": self.gkev(verdict)}
+        kw.update(over)
+        return page_state(**kw)
+
+    def hub1(self, verdict, image="grafana/grafana-oss:13.0.2", status="up_to_date", **over):
+        """관리 장비: 컨테이너 하나이고 다른 원인은 없다. 컨테이너 판정만 바꿔 본다."""
+        return self.one("hub1", **{k: v for k, v in self.mac_state(verdict, image, status, **over).items() if k not in ("now", "ui")})
+
+    def click(self, state, text):
+        return self.run_cases([{"kind": "click", "state": state, "id": "hub1", "text": text}])[0]
+
+    @staticmethod
+    def flat(text):
+        return " ".join(text.split())
+
+    def test_container_patched_verdict_keeps_the_device_green(self):
+        d = self.hub1(self.cverdict("patched"))
+        self.assertEqual(d["vulns"], ["patched"])
+        self.assertEqual(d["level"], "green")
+        text = self.flat(d["text"])
+        self.assertIn("우리 장비: Grafana 13.0.2 사용 중. 이 취약점은 12.0.0 이하 일부 버전에만 해당해 영향 없음(컨테이너 기준)", text)
+        self.assertIn("✓ CVE-2025-4123 Grafana: 악성 스크립트 실행, 다른 사이트로 유도 버전 확인으로 해결됨", text)
+        self.assertIn("버전 확인으로 해결됨 1개", text)
+        self.assertNotIn("제품 이름으로만 판정", text)
+        self.assertEqual(d["vulnButtons"], [])
+
+    def test_container_patched_with_unknown_affected_max(self):
+        text = self.flat(self.hub1(self.cverdict("patched", affected_max=None))["text"])
+        self.assertIn("Grafana 13.0.2 사용 중. 이 취약점은 일부 버전에만 해당해 영향 없음(컨테이너 기준)", text)
+        self.assertNotIn("None", text)
+        self.assertNotIn("null", text)
+
+    def test_container_patched_by_branch_fix_shows_the_fix_base(self):
+        v = self.cverdict("patched", version="11.6.1", patched_by="branch_fix", fixed=["11.6.1"])
+        text = self.flat(self.hub1(v)["text"])
+        self.assertIn("Grafana 11.6.1 사용 중. 11.6 갈래의 수정 기준 11.6.1 이상이라 영향 없음(컨테이너 기준)", text)
+        self.assertNotIn("보안판 태그", text)
+
+    def test_security_tag_note_shows_for_both_patched_rules(self):
+        v = self.cverdict("patched", version="11.6.1-security-01", patched_by="branch_fix", security_tag=True, fixed=["11.6.1"])
+        text = self.flat(self.hub1(v)["text"])
+        self.assertIn("Grafana 11.6.1-security-01 사용 중. 11.6 갈래의 수정 기준 11.6.1 이상이라 영향 없음(컨테이너 기준). 보안판 태그(-security-NN)로 판단", text)
+        v = self.cverdict("patched", version="12.0.0-security-01", patched_by="above_max", security_tag=True)
+        text = self.flat(self.hub1(v)["text"])
+        self.assertIn("12.0.0 이하 일부 버전에만 해당해 영향 없음(컨테이너 기준). 보안판 태그(-security-NN)로 판단", text)
+        # 상한보다 확실히 높으면 보안판 규칙을 쓰지 않았으므로 표시하지 않는다.
+        v = self.cverdict("patched", version="13.0.2-security-01", patched_by="above_max", security_tag=True)
+        text = self.flat(self.hub1(v)["text"])
+        self.assertIn("12.0.0 이하 일부 버전에만 해당해 영향 없음(컨테이너 기준)", text)
+        self.assertNotIn("보안판 태그", text)
+
+    def test_container_vulnerable_guidance_without_service_names_the_image(self):
+        v = self.cverdict("vulnerable", version="11.6.0", service="")
+        text = self.flat(self.hub1(v)["text"])
+        self.assertIn("할 일: grafana/grafana-oss:11.6.0 이미지를 쓰는 설정에서 image 태그를", text)
+        self.assertNotIn(" 서비스의", text)
+
+    def test_container_vulnerable_pinned_is_red_with_compose_guidance(self):
+        d = self.hub1(self.cverdict("vulnerable", version="11.6.0"))
+        self.assertEqual((d["vulns"], d["level"]), (["open"], "red"))
+        text = self.flat(d["text"])
+        self.assertIn("우리 장비: Grafana 11.6.0 사용 중. 이 버전은 취약점에 해당합니다", text)
+        self.assertIn("할 일: secdash 프로젝트 compose 파일에서 grafana 서비스의 image 태그를 12.0.0보다 높은 버전이나 같은 갈래의 수정판으로 바꾼 뒤 이미지 갱신을 누르세요.", text)
+        self.assertNotIn("secdash-grafana-1의", text)  # 컨테이너 이름은 compose 파일에 없다.
+        self.assertEqual(d["links"], ["https://nvd.nist.gov/vuln/detail/CVE-2025-4123"] * 2)
+        self.assertNotIn("제품 이름으로만 판정", text)
+        self.assertEqual([b["text"] for b in d["vulnButtons"]], ["이미 조치함"])  # 빨강은 직접 해결했다고 표시할 길이 남는다.
+
+    def test_container_vulnerable_guidance_without_project_or_max(self):
+        v = self.cverdict("vulnerable", version="11.6.0", project="", affected_max=None)
+        text = self.flat(self.hub1(v)["text"])
+        self.assertIn("할 일: compose 파일에서 grafana 서비스의 image 태그를 수정 버전이나 같은 갈래의 수정판으로 바꾼 뒤 이미지 갱신을 누르세요.", text)
+        self.assertNotIn("프로젝트 compose", text)
+
+    def test_container_vulnerable_with_moving_tag_points_to_nvd(self):
+        v = self.cverdict("vulnerable", version="11.6", pinned=False)
+        d = self.hub1(v)
+        self.assertEqual(d["level"], "red")
+        text = self.flat(d["text"])
+        self.assertIn("할 일: 수정 버전은 NVD에서 확인하세요.", text)
+        self.assertNotIn("compose 파일에서", text)
+        self.assertEqual([b["text"] for b in d["vulnButtons"]], ["이미 조치함"])
+
+    def latest_state(self, **over):
+        v = self.cverdict("unknown", version="latest", pinned=False, reason="태그가 버전이 아님", patched_by=None)
+        return self.mac_state(v, image="grafana/grafana-oss:latest", status="update_available", **over)
+
+    def test_container_unknown_latest_with_update_offers_image_update(self):
+        d = {x["id"]: x for x in self.run_cases([{"kind": "probe", "state": self.latest_state()}])[0]["devs"]}["hub1"]
+        self.assertEqual((d["vulns"], d["level"]), (["open"], "red"))
+        text = self.flat(d["text"])
+        self.assertIn("우리 장비: Grafana latest 사용 중. 판정하지 못했습니다: 태그가 버전이 아님", text)
+        self.assertNotIn("버전을 확인하지 못했습니다", text)
+        self.assertIn("할 일: 이미지 갱신으로 고쳐질 수 있습니다.", text)
+        self.assertEqual([b["text"] for b in d["vulnButtons"]], ["이미지 갱신", "이미 조치함"])  # 이미 조치함은 펼친 곳에 되풀이하지 않는다.
+        self.assertNotIn("제품 이름으로만 판정", text)
+
+    def test_unknown_update_button_sends_project_and_service(self):
+        r = self.click(self.latest_state(), "이미지 갱신")
+        self.assertTrue(r["clicked"])
+        self.assertEqual(r["sent"], [{"action": "image_update", "target": "hub1", "project": "secdash", "service": "grafana"}])
+        r = self.click(self.latest_state(), "이미 조치함")
+        self.assertEqual(r["sent"], [{"action": "vuln_ack", "target": "hub1", "cve": "CVE-2025-4123"}])
+
+    def test_unknown_update_button_is_disabled_while_the_request_waits(self):
+        waiting = [{"action": "image_update", "target": "hub1", "project": "secdash", "service": "grafana"}]
+        state = self.latest_state(requests=waiting)
+        d = self.run_cases([{"kind": "probe", "state": state}])[0]["devs"][0]
+        b = {x["text"]: x for x in d["vulnButtons"]}
+        self.assertTrue(b["이미지 갱신"]["disabled"])
+        self.assertIn("이미 대기 중", b["이미지 갱신"]["title"])
+        self.assertFalse(b["이미 조치함"]["disabled"])
+        r = self.click(state, "이미지 갱신")
+        self.assertEqual(r, {"found": True, "clicked": False, "sent": []})
+
+    def test_unknown_acknowledge_button_is_disabled_while_the_ack_waits(self):
+        waiting = [{"action": "vuln_ack", "target": "hub1", "cve": "CVE-2025-4123"}]
+        state = self.latest_state(requests=waiting)
+        d = self.run_cases([{"kind": "probe", "state": state}])[0]["devs"][0]
+        b = {x["text"]: x for x in d["vulnButtons"]}
+        self.assertTrue(b["이미 조치함"]["disabled"])
+        self.assertFalse(b["이미지 갱신"]["disabled"])
+        self.assertIn("조치함 요청이 접수되어", d["text"])
+        self.assertEqual(self.click(state, "이미 조치함")["sent"], [])
+
+    def test_unknown_without_the_update_branch_keeps_only_acknowledge_button(self):
+        reason = "NVD 영향 범위 사이의 버전이라 판단할 수 없음"
+        # 고정 태그(pinned)는 새 이미지가 있어도 이미지 갱신으로 고쳐지지 않는다.
+        v = self.cverdict("unknown", version="11.1.5", reason=reason)
+        d = self.hub1(v, image="grafana/grafana-oss:11.1.5", status="update_available")
+        text = self.flat(d["text"])
+        self.assertIn("우리 장비: Grafana 11.1.5 사용 중. 판정하지 못했습니다: " + reason, text)
+        self.assertNotIn("이미지 갱신으로 고쳐질 수 있습니다", text)
+        self.assertEqual([b["text"] for b in d["vulnButtons"]], ["이미 조치함"])
+        # 태그가 버전이 아니어도 새 이미지가 없으면 안내하지 않는다.
+        v = self.cverdict("unknown", version="latest", pinned=False, reason="태그가 버전이 아님")
+        d = self.hub1(v, image="grafana/grafana-oss:latest", status="up_to_date")
+        self.assertEqual([b["text"] for b in d["vulnButtons"]], ["이미 조치함"])
+        # digest 이미지는 version이 빈 문자열이라 이미지 갱신 대상이 아니다.
+        v = self.cverdict("unknown", version="", pinned=False, reason="태그가 버전이 아님", image="grafana/grafana-oss@sha256:" + "a" * 64)
+        d = self.hub1(v, image="grafana/grafana-oss@sha256:" + "a" * 64, status="update_available")
+        self.assertEqual([b["text"] for b in d["vulnButtons"]], ["이미 조치함"])
+        text = self.flat(d["text"])
+        self.assertIn("우리 장비: 판정하지 못했습니다: 태그가 버전이 아님", text)
+        self.assertNotIn("사용 중. 판정", text)
+        # 컨테이너가 unknown이 아니면(다른 컨테이너 때문에 노드가 unknown) 그 컨테이너로 안내하지 않는다.
+        v = self.cverdict("unknown", version="latest", pinned=False, reason="x")
+        v["containers"][0]["state"] = "patched"
+        d = self.hub1(v, image="grafana/grafana-oss:latest", status="update_available")
+        self.assertEqual([b["text"] for b in d["vulnButtons"]], ["이미 조치함"])
+
+    def test_container_ack_wins_over_verdict(self):
+        acks = {"acks": {"hub1|CVE-2025-4123": {"at": 1_800_000_000 - 5, "email": "o@example.com"}}}
+        d = self.hub1(self.cverdict("vulnerable", version="11.6.0"), acks=acks)
+        self.assertEqual((d["vulns"], d["level"]), (["ack"], "green"))
+
+    def test_no_verdict_keeps_the_old_wording_and_red(self):
+        d = self.hub1(None)
+        self.assertEqual((d["vulns"], d["level"]), (["open"], "red"))
+        text = self.flat(d["text"])
+        self.assertIn("화면은 제품 이름으로만 판정해 버전을 확인하지 못합니다", text)
+        self.assertNotIn("우리 장비:", text)
+        self.assertEqual([b["text"] for b in d["vulnButtons"]], ["이미 조치함"])
+
+    def test_vulnerability_title_translates_types_once(self):
+        def title(name, **item):
+            kev = self.gkev(None, name=name)
+            kev["items"][0].update(item)
+            return self.flat(self.hub1(None, kev=kev)["text"])
+        self.assertIn("CVE-2025-4123 Grafana: 악성 스크립트 실행, 다른 사이트로 유도", title("Grafana Open Redirect and Cross-site Scripting Vulnerability"))
+        # 같은 번역이 두 번 나오지 않고 표 순서대로 보인다.
+        t = title("Cross-site scripting (XSS) and Open Redirect, stored XSS")
+        self.assertIn("Grafana: 악성 스크립트 실행, 다른 사이트로 유도", t)
+        self.assertEqual(t.count("악성 스크립트 실행"), 1)
+        # 하이픈이 없거나 공백인 표기도 같은 유형이다.
+        self.assertIn("CVE-2025-4123 Grafana: 악성 스크립트 실행", title("Grafana Cross Site Scripting Vulnerability"))
+        self.assertIn("CVE-2025-4123 Grafana: 요청 위조", title("Grafana Cross Site Request Forgery"))
+        # 제품이 비면 software 첫 값을 쓴다.
+        self.assertIn("CVE-2025-4123 Zed: 서비스 중단", title("Denial of Service in Zed", product="", software=["Zed"]))
+
+    def test_unmatched_vulnerability_name_is_shown_once_as_the_title(self):
+        name = "Grafana Frobnication Flaw"
+        text = self.flat(self.hub1(None, kev=self.gkev(None, name=name))["text"])
+        self.assertIn("CVE-2025-4123 " + name, text)
+        self.assertNotIn("Grafana:", text)
+        self.assertEqual(text.count(name), 1)
+        # 번역이 있으면 원문은 펼친 곳에 남는다.
+        text = self.flat(self.hub1(None)["text"])
+        self.assertEqual(text.count("Grafana Open Redirect and Cross-site Scripting (XSS) Vulnerability"), 1)
+
+    def test_dsm_verdict_behavior_is_unchanged(self):
+        versions = {"nodes": {"nas": {"kind": "synology_dsm", "product": "Synology DSM", "version": "7.2.2-72806-9", "read_at": 1_800_000_000 - 60, "error": ""}}}
+        def dsm(state, **over):
+            v = {"state": state, "product": "Synology DSM", "version": "7.2.2-72806-9", "fixed": ["7.2.2-72806-9"], "read_at": 1_800_000_000 - 60}
+            v.update(over)
+            item = {"cve": "CVE-2024-10441", "matched": True, "nodes": ["nas"], "software": ["Synology DSM"], "os_package": False,
+                    "vendor": "Synology", "product": "Synology DSM", "name": "Synology DiskStation Manager Remote Code Execution", "added": "2026-01-01",
+                    "verdicts": {"nas": v}}
+            return self.one("nas", kev={"items": [item]}, versions=versions)
+        d = dsm("patched")
+        self.assertEqual((d["vulns"], d["level"]), (["patched"], "green"))
+        self.assertIn("우리 장비: DSM 7.2.2-72806-9, 수정 버전 7.2.2-72806-9 이상", self.flat(d["text"]))
+        d = dsm("vulnerable", fixed=["7.2.3-1"])
+        self.assertEqual((d["vulns"], d["level"]), (["open"], "red"))
+        text = self.flat(d["text"])
+        self.assertIn("우리 장비: DSM 7.2.2-72806-9는 수정 버전 7.2.3-1보다 낮습니다. DSM을 업데이트하세요", text)
+        self.assertIn("제품 이름으로만 판정", text)  # DSM은 기존 화면 그대로다.
+        self.assertEqual([b["text"] for b in d["vulnButtons"]], ["이미 조치함"])
+        d = dsm("unknown", reason="수정 갈래 사이의 버전이라 판단할 수 없음")
+        self.assertEqual((d["vulns"], d["level"]), (["open"], "red"))
+        self.assertIn("우리 장비: 버전을 확인하지 못했습니다: 수정 갈래 사이의 버전이라 판단할 수 없음", self.flat(d["text"]))
+
+    def test_container_verdict_values_are_text_only(self):
+        evil = "<img src=x onerror=alert(1)>"
+        v = self.cverdict("vulnerable", version=evil, product=evil, project=evil, service=evil)
+        d = self.hub1(v)
+        self.assertIn(evil, d["text"])  # 글자 그대로 보일 뿐 태그로 해석하지 않는다.
+        self.assertNotIn("img", d["tags"])
 
     def test_security_zero_with_unknown_other_is_not_green(self):
         d = self.one("db1", patch=self.patch_of(db1=os_node(0, None)))

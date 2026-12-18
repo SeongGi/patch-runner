@@ -151,6 +151,7 @@ try { const t = localStorage.getItem('patch-theme'); if (t === 'light' || t === 
   .vuln.gray > summary:hover { border-color:var(--line-strong); }
   .vuln .more > * + * { margin-top:6px; }
   .vuln .more button { margin-top:8px; }
+  .vitem > .why button { margin:4px 8px 0 0; }
   .vitem + .vitem { margin-top:8px; }
   a { color:var(--accent); text-underline-offset:2px; }
   .pkgs { margin-top:6px; max-height:240px; overflow-y:auto; }
@@ -489,11 +490,68 @@ function verdictLine(vn, verdict, lowerText) {
   if (lowerText) return fixed ? `${name} ${version}${eunNeun(version)} 수정 버전 ${fixed}보다 낮습니다. ${name}을 업데이트하세요` : `${name} ${version}${eunNeun(version)} 수정 버전보다 낮습니다. ${name}을 업데이트하세요`;
   return fixed ? `${name} ${version}, 수정 버전 ${fixed} 이상` : `${name} ${version}`;
 }
+// 취약점 이름(KEV name)에서 유형을 찾아 쉬운 한국어로 바꾸는 표다. 표 순서대로 보이고 같은 번역은 한 번만 쓴다.
+const VULN_TYPES = [
+  [/cross[- ]site scripting|\bXSS\b/i, '악성 스크립트 실행'],
+  [/open redirect/i, '다른 사이트로 유도'],
+  [/remote code execution|code injection|command injection/i, '원격 코드 실행'],
+  [/SQL injection/i, 'DB 명령 삽입'],
+  [/path traversal|directory traversal/i, '허용되지 않은 파일 접근'],
+  [/authentication bypass|missing authentication|improper authentication/i, '로그인 우회'],
+  [/privilege escalation|improper privilege/i, '권한 상승'],
+  [/use-after-free|buffer overflow|out-of-bounds|memory corruption/i, '메모리 오류'],
+  [/server-side request forgery|\bSSRF\b/i, '내부망 요청 위조'],
+  [/deserialization/i, '위험한 데이터 해석'],
+  [/cross[- ]site request forgery|\bCSRF\b/i, '요청 위조'],
+  [/denial[- ]of[- ]service/i, '서비스 중단'],
+  [/information disclosure|exposure of sensitive/i, '정보 노출'],
+];
+function vulnTypes(k) {
+  const name = String(k.name ?? '');
+  const types = [];
+  for (const [re, ko] of VULN_TYPES) if (re.test(name) && !types.includes(ko)) types.push(ko);
+  return types;
+}
+function vulnTitle(k) {
+  const types = vulnTypes(k);
+  if (!types.length) return plain(k.name);
+  const product = textOr(k.product, textOr(list(k.software)[0], ''));
+  return product ? `${product}: ${types.join(', ')}` : types.join(', ');
+}
+// 컨테이너 판정에서 "우리 장비" 줄 문장을 만든다.
+function containerLine(verdict) {
+  const name = plain(verdict.product);
+  const version = plain(verdict.version);
+  const used = verdict.version ? `${name} ${version} 사용 중. ` : '';
+  if (verdict.state === 'patched') {
+    // 보안판 규칙은 태그 숫자가 근거 버전(상한이나 같은 갈래의 수정 기준)과 같을 때만 판정을 바꾼다. 그때만 안내한다.
+    const nums = String(verdict.version ?? '').split('-')[0];
+    const basis = verdict.patched_by === 'branch_fix' ? list(verdict.fixed).map(String) : [String(verdict.affected_max ?? '')];
+    const tag = verdict.security_tag === true && basis.includes(nums) ? '. 보안판 태그(-security-NN)로 판단' : '';
+    if (verdict.patched_by === 'branch_fix') {
+      const branch = String(verdict.version ?? '').split('-')[0].split('.').slice(0, 2).join('.');
+      const base = fixedText(verdict);
+      const rule = base ? `${branch} 갈래의 수정 기준 ${base} 이상이라` : `${branch} 갈래의 수정판 이상이라`;
+      return `${used}${rule} 영향 없음(컨테이너 기준)${tag}`;
+    }
+    const max = verdict.affected_max ? `${plain(verdict.affected_max)} 이하 일부 버전에만` : '일부 버전에만';
+    return `${used}이 취약점은 ${max} 해당해 영향 없음(컨테이너 기준)${tag}`;
+  }
+  if (verdict.state === 'vulnerable') return `${used}이 버전은 취약점에 해당합니다`;
+  return `${used}${verdict.reason ? `판정하지 못했습니다: ${plain(verdict.reason)}` : '판정하지 못했습니다'}`;
+}
 // 취약점 판정: 조치함 표시가 있으면 초록 보안 업데이트가 모두 적용된 OS 패키지 취약점이면 회색 그 밖에는 빨강이다.
 function vulnState(m, k) {
   const ack = dict(dict(st.acks).acks)[`${m.id}|${k.cve}`] ?? null;
   if (ack) return { k, state: 'ack', ack };
   const verdict = dict(k.verdicts)[m.id] ?? null;
+  if (verdict?.source === 'container') {
+    // 컨테이너 판정은 장비 버전(versions.json)이 아니라 판정이 담은 제품 이름을 쓴다. 판정을 못 한 경우도 빨강으로 두되 판정은 남긴다.
+    const cvn = { product: verdict.product };
+    if (verdict.state === 'patched') return { k, state: 'patched', verdict, vn: cvn };
+    if (verdict.state === 'vulnerable') return { k, state: 'open', verdict, vn: cvn, lower: true };
+    return { k, state: 'open', unknownSec: k.os_package === true && m.sec === null, verdict, vn: cvn };
+  }
   const vn = versionOf(m.id);
   if (verdict?.state === 'patched') return { k, state: 'patched', verdict, vn };
   if (verdict?.state === 'vulnerable') return { k, state: 'open', verdict, vn, lower: true };
@@ -851,20 +909,60 @@ function appSection(m) {
   return sec;
 }
 
+// 컨테이너 판정에서 "할 일" 줄의 내용을 만든다. 줄에 보일 것이 없으면 null이다.
+// withAck가 true이면 이미 조치함 버튼도 이 줄에 있으므로 펼친 곳에는 다시 넣지 않는다.
+function containerTodo(m, v) {
+  const verdict = v.verdict;
+  const k = v.k;
+  const cs = list(verdict.containers).map(dict);
+  const nvd = CVE_RE.test(String(k.cve)) ? el('a', { href: NVD_URL + k.cve, target: '_blank', rel: 'noopener noreferrer' }, 'NVD에서 자세히 보기') : null;
+  if (verdict.state === 'vulnerable') {
+    const c = cs.find((x) => x.state === 'vulnerable' && x.pinned === true);
+    if (c) {
+      const max = verdict.affected_max ? `${plain(verdict.affected_max)}보다 높은 버전이나 같은 갈래의 수정판` : '수정 버전이나 같은 갈래의 수정판';
+      // compose 파일에서 찾을 수 있는 이름(프로젝트와 서비스)으로 안내한다. 컨테이너 이름은 compose 파일에 없다.
+      // 서비스 이름이 없으면(compose 밖에서 띄운 컨테이너) 이미지 이름으로 안내한다.
+      const where = !textOr(c.service, '') ? `${plain(c.image)} 이미지를 쓰는 설정에서`
+        : c.project ? `${plain(c.project)} 프로젝트 compose 파일에서 ${plain(c.service)} 서비스의` : `compose 파일에서 ${plain(c.service)} 서비스의`;
+      return { nodes: [`${where} image 태그를 ${max}으로 바꾼 뒤 이미지 갱신을 누르세요. `, nvd], withAck: false };
+    }
+    return { nodes: ['수정 버전은 NVD에서 확인하세요. ', nvd], withAck: false };
+  }
+  if (verdict.state === 'unknown') {
+    // 태그가 버전이 아닌(latest 같은) 컨테이너가 새 이미지가 있으면 이미지 갱신으로 고쳐질 수 있다.
+    for (const x of cs) {
+      // 태그가 버전이 아닌 경우만이다. digest 이미지는 version이 빈 문자열이라 이미지 갱신으로 알 수 없다.
+      if (x.state !== 'unknown' || x.pinned !== false || typeof x.version !== 'string' || !x.version) continue;
+      const app = m.apps.find((a) => a.project === x.project && a.service === x.service && a.status === 'update_available');
+      if (!app) continue;
+      const waiting = list(st.requests).some((r) => r.target === m.id && r.cve === k.cve);
+      return { withAck: true, nodes: ['이미지 갱신으로 고쳐질 수 있습니다. ',
+        actionButton(ACTION_NAME.image_update, why('image_update', m.img, app, m.id), () => ask('image_update', m.id, { container: app })),
+        actionButton('이미 조치함', waiting ? '요청을 처리하는 중입니다' : '', () => ask('vuln_ack', m.id, { vuln: k }))] };
+    }
+  }
+  return null;
+}
+
 function vulnItem(m, v) {
   const k = v.k;
   const key = 'vuln:' + m.id + ':' + k.cve;
   const waiting = list(st.requests).some((r) => r.target === m.id && r.cve === k.cve);
-  const title = v.state === 'ack' ? `✓ ${plain(k.cve)} ${plain(k.product)} 조치함(${fmtDate(v.ack.at)})`
-    : v.state === 'patched' ? `✓ ${plain(k.cve)} ${plain(k.product)} 버전 확인으로 해결됨`
-    : v.state === 'resolved' ? `${plain(k.cve)} ${plain(k.product)} 해결 가능성 높음` : `${plain(k.cve)} ${plain(k.product)}`;
-  const more = el('div', { class: 'more' }, el('div', {}, plain(k.name)), el('div', { class: 'muted' }, `${plain(k.vendor)}, 추가일 ${plain(k.added)}`));
+  const problem = vulnTitle(k);
+  const title = v.state === 'ack' ? `✓ ${plain(k.cve)} ${problem} 조치함(${fmtDate(v.ack.at)})`
+    : v.state === 'patched' ? `✓ ${plain(k.cve)} ${problem} 버전 확인으로 해결됨`
+    : v.state === 'resolved' ? `${plain(k.cve)} ${problem} 해결 가능성 높음` : `${plain(k.cve)} ${problem}`;
+  const container = v.verdict?.source === 'container';
+  const todo = container && v.state === 'open' ? containerTodo(m, v) : null;
+  // 제목이 원문 이름이면 펼친 곳에 같은 이름을 되풀이하지 않는다.
+  const more = el('div', { class: 'more' }, vulnTypes(k).length ? el('div', {}, plain(k.name)) : null, el('div', { class: 'muted' }, `${plain(k.vendor)}, 추가일 ${plain(k.added)}`));
   if (CVE_RE.test(String(k.cve))) more.append(el('div', {}, el('a', { href: NVD_URL + k.cve, target: '_blank', rel: 'noopener noreferrer' }, 'NVD에서 자세히 보기')));
   if (v.verdict) more.append(el('div', { class: 'muted' }, `버전 판정: ${fmtTime(v.verdict.read_at)} 읽음`));
   if (v.state === 'open') {
     if (k.os_package === true && m.sec > 0) more.append(el('div', { class: 'orange' }, '보안 업데이트로 해결될 수 있습니다.'));
-    more.append(el('div', { class: 'muted' }, '장비를 이미 업데이트해 이 취약점이 해결됐으면 누르세요. 화면은 제품 이름으로만 판정해 버전을 확인하지 못합니다.'),
-      actionButton('이미 조치함', waiting ? '요청을 처리하는 중입니다' : '', () => ask('vuln_ack', m.id, { vuln: k })));
+    // 컨테이너 판정이 있으면 버전을 이미 읽었으므로 "제품 이름으로만 판정" 문구를 쓰지 않는다. 이미지 갱신 분기는 버튼이 보이는 줄에 있다.
+    if (!container) more.append(el('div', { class: 'muted' }, '장비를 이미 업데이트해 이 취약점이 해결됐으면 누르세요. 화면은 제품 이름으로만 판정해 버전을 확인하지 못합니다.'));
+    if (!todo?.withAck) more.append(actionButton('이미 조치함', waiting ? '요청을 처리하는 중입니다' : '', () => ask('vuln_ack', m.id, { vuln: k })));
   } else if (v.state === 'ack') {
     more.append(el('div', { class: 'muted' }, `표시한 사람: ${plain(v.ack.email)}, ${fmtTime(v.ack.at)}`),
       actionButton('표시 취소', waiting ? '요청을 처리하는 중입니다' : '', () => ask('vuln_unack', m.id, { vuln: k })));
@@ -872,9 +970,11 @@ function vulnItem(m, v) {
   const d = el('details', { class: 'vuln ' + (v.state === 'ack' || v.state === 'patched' ? 'ok' : v.state === 'resolved' ? 'gray' : 'open'), open: openKeys.has(key), ontoggle: () => { if (d.open) openKeys.add(key); else openKeys.delete(key); } },
     el('summary', {}, title), more);
   const box = el('div', { class: 'vitem' }, d);
-  if (v.state === 'patched') box.append(el('div', { class: 'why green' }, verdictLine(v.vn, v.verdict, false)));
-  if (v.state === 'open' && v.lower) box.append(el('div', { class: 'why red' }, verdictLine(v.vn, v.verdict, true)));
-  if (v.state === 'open' && v.verdict?.state === 'unknown' && v.verdict.reason) box.append(el('div', { class: 'why' }, `버전을 확인하지 못했습니다: ${v.verdict.reason}`));
+  // 펼치지 않아도 보이는 줄: 우리 장비(판정 문장)와 할 일.
+  if (v.state === 'patched') box.append(el('div', { class: 'why green' }, `우리 장비: ${container ? containerLine(v.verdict) : verdictLine(v.vn, v.verdict, false)}`));
+  if (v.state === 'open' && v.lower) box.append(el('div', { class: 'why red' }, `우리 장비: ${container ? containerLine(v.verdict) : verdictLine(v.vn, v.verdict, true)}`));
+  if (v.state === 'open' && !v.lower && (container || (v.verdict?.state === 'unknown' && v.verdict.reason))) box.append(el('div', { class: 'why' }, `우리 장비: ${container ? containerLine(v.verdict) : `버전을 확인하지 못했습니다: ${v.verdict.reason}`}`));
+  if (todo) box.append(el('div', { class: 'why' }, '할 일: ', ...todo.nodes));
   if (v.state === 'resolved') box.append(el('div', { class: 'why' }, '이 서버의 보안 업데이트가 모두 적용되어 해결됐을 가능성이 높습니다.'));
   if (v.state === 'open' && v.unknownSec) box.append(el('div', { class: 'why orange' }, '보안 업데이트 적용 여부를 알 수 없음'));
   if (waiting) box.append(el('div', { class: 'why' }, `조치함 요청이 접수되어 ${hostName()}${iGa(hostName())} 반영하기를 기다리는 중입니다.`));
