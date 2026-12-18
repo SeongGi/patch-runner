@@ -57,6 +57,8 @@ IMAGES_TIMEOUT = 120  # 컨테이너 조회다.
 KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 KEV_TIMEOUT = 30
 KEV_DAYS = 30
+KEV_LINKS_MAX = 3  # 항목마다 두는 제조사 공지 주소의 상한이다.
+KEV_ACTION_MAX = 400  # CISA 권고 문장을 자르는 길이다.
 USER_AGENT = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
 MAX_PACKAGES = 200
@@ -1002,12 +1004,42 @@ def nvd_http(url: str, timeout: int = NVD_TIMEOUT) -> tuple:
 NVD_CPE_MAX = 1000  # 제품별로 거르기 전 일치 목록의 상한이다. 넘기면 truncated로 표시하고 판정은 unknown이다.
 NVD_STR_MAX = 200
 NVD_BOUNDS = ("versionStartIncluding", "versionStartExcluding", "versionEndIncluding", "versionEndExcluding")
+NVD_REFS_MAX = 5
+LINK_URL_MAX = 300
+LINK_URL_RE = re.compile(r"https://([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\.?)(:[0-9]{1,5})?(/[^\s\"'<>\\`]*)?")
+
+
+def safe_url(url) -> tuple | None:
+    """화면에 링크로 내보내도 되는 주소인지 검사한다. 맞으면 (주소, 소문자로 바꾸고 끝 점을 지운 호스트)를 돌려준다.
+
+    https만 받고 300자를 넘거나 공백, 따옴표, 꺾쇠, 역슬래시, 역따옴표가 든 주소는 버린다. 화면도 같은 규칙으로 다시 검사한다.
+    """
+    if not isinstance(url, str) or len(url) > LINK_URL_MAX:
+        return None
+    m = LINK_URL_RE.fullmatch(url)
+    if not m:
+        return None
+    return url, m.group(1).lower().rstrip(".")
+
+
+def link_host_excluded(host: str) -> bool:
+    """NVD와 CISA 자신의 주소는 제조사 공지가 아니라서 뺀다. evilcisa.gov처럼 이름만 닮은 호스트는 남긴다."""
+    return host == "nvd.nist.gov" or host == "cisa.gov" or host.endswith(".cisa.gov")
+
+
+def vendor_link(url) -> str | None:
+    """safe_url을 통과하고 제외 호스트가 아닌 주소만 돌려준다."""
+    r = safe_url(url)
+    if r is None or link_host_excluded(r[1]):
+        return None
+    return r[0]
 
 
 def fetch_nvd_record(cve: str, http=nvd_http) -> dict:
     """NVD에서 CVE의 영어 설명과 CPE 일치 목록을 받는다. 보내는 값은 검증한 CVE id뿐이다.
 
-    돌려주는 값은 {"description", "cpe": [...]}이고 목록이 넘치면 "truncated": True가 더해진다.
+    돌려주는 값은 {"description", "cpe": [...], "refs": [...]}이고 목록이 넘치면 "truncated": True가 더해진다.
+    refs는 Vendor Advisory나 Mitigation 표시가 있는 https 링크 {"url", "mitigation"}이고 Mitigation 표시가 있는 것을 앞에 두어 5개까지 담는다.
     cpe 항목은 criteria 전체 문자열과 있는 version 경계만 담는다. 200자를 넘는 문자열이 있으면 "bad": True로 표시한다.
     """
     if not CVE_RE.match(cve):
@@ -1021,10 +1053,29 @@ def fetch_nvd_record(cve: str, http=nvd_http) -> dict:
             continue
         for d in c.get("descriptions") or []:
             if isinstance(d, dict) and d.get("lang") == "en" and isinstance(d.get("value"), str) and d["value"].strip():
-                out = {"description": d["value"].strip()[:4000], "cpe": []}
+                out = {"description": d["value"].strip()[:4000], "cpe": [], "refs": _collect_refs(c)}
                 _collect_cpe(c, out)
                 return out
     raise RuntimeError("NVD에 영어 설명이 없습니다")
+
+
+def _collect_refs(cve_obj: dict) -> list:
+    """references 가운데 Vendor Advisory나 Mitigation 표시가 있고 vendor_link를 통과한 것을 모은다. 같은 주소는 먼저 나온 것만 둔다."""
+    out: list = []
+    seen: set = set()
+    for r in cve_obj.get("references") or []:
+        if not isinstance(r, dict) or not isinstance(r.get("tags"), list):
+            continue
+        tags = r["tags"]
+        if "Vendor Advisory" not in tags and "Mitigation" not in tags:
+            continue
+        url = vendor_link(r.get("url"))
+        if url is None or url in seen:
+            continue
+        seen.add(url)
+        out.append({"url": url, "mitigation": "Mitigation" in tags})
+    out.sort(key=lambda x: not x["mitigation"])  # 안정 정렬이라 같은 쪽끼리는 NVD 순서를 지킨다.
+    return out[:NVD_REFS_MAX]
 
 
 def _collect_cpe(cve_obj: dict, out: dict) -> None:
@@ -1063,22 +1114,32 @@ def nvd_rate_reset() -> None:
 
 
 class NvdClient:
-    """NVD 설명과 CPE 범위를 state/nvd-cache.json에 7일 두고 쓴다. 요청 사이는 6초 띄우고 실패하면 옛 캐시를 쓴다."""
+    """NVD 설명과 CPE 범위와 참고 링크를 state/nvd-cache.json에 7일 두고 쓴다. 요청 사이는 6초 띄우고 실패하면 옛 캐시를 쓴다.
 
-    def __init__(self, state_dir: Path, http=nvd_http, now=time.time, sleep=time.sleep):
+    한 인스턴스 안에서는 같은 CVE를 한 번만 받으러 간다(성공이든 실패든). want_refs가 참이면 refs 키가 없는 옛 항목도 다시 받는다.
+    """
+
+    def __init__(self, state_dir: Path, http=nvd_http, now=time.time, sleep=time.sleep, *, want_refs: bool = False):
         self.state_dir, self.http, self.now, self.sleep = state_dir, http, now, sleep
+        self.want_refs = want_refs
+        self._tried: set = set()
 
     def entry(self, cve: str, need_cpe: bool = True) -> dict | None:
         """캐시 항목 {"description", "cpe"?, "truncated"?}를 돌려준다. 받지도 못하고 캐시도 없으면 None이다.
 
-        need_cpe이면 cpe 키가 없는 옛 항목은 7일 안이어도 한 번 다시 받는다. 받지 못하면 옛 항목을 그대로 돌려준다.
+        need_cpe이면 cpe 키가 없는 옛 항목은 7일 안이어도 한 번 다시 받는다. want_refs이면 refs 키가 없는 옛 항목도 그렇다.
+        받지 못하면 옛 항목을 그대로 돌려준다. 이 인스턴스에서 이미 받으려고 한 CVE는 다시 받지 않고 옛 항목이나 None을 돌려준다.
         """
         cache = read_json(self.state_dir / "nvd-cache.json").get("cves")
         old = cache.get(cve) if isinstance(cache, dict) else None
         old = old if isinstance(old, dict) and isinstance(old.get("description"), str) else None
         has_cpe = bool(old) and isinstance(old.get("cpe"), list)
-        if old and self.now() - (old.get("fetched_at") or 0) < NVD_TTL and (has_cpe or not need_cpe):
+        has_refs = bool(old) and isinstance(old.get("refs"), list)
+        if old and self.now() - (old.get("fetched_at") or 0) < NVD_TTL and (has_cpe or not need_cpe) and (has_refs or not self.want_refs):
             return old
+        if cve in self._tried:
+            return old
+        self._tried.add(cve)
         last = _nvd_last[0]
         if last is not None and 0 <= self.now() - last < NVD_INTERVAL:  # 시계가 거꾸로 간 경우는 기다리지 않는다.
             self.sleep(NVD_INTERVAL - (self.now() - last))
@@ -1260,12 +1321,10 @@ def _product_matches(matches: list, cpe: str) -> list:
             and isinstance(m.get("criteria"), str) and m["criteria"].lower().startswith(prefix)]
 
 
-def fix_base_tag(tag: str, matches: list, cpe: str) -> str | None:
-    """vulnerable로 판정된 태그의 수정 기준 태그를 돌려준다. 없으면 None이다.
+def _pinned_tag_parts(tag: str) -> tuple | None:
+    """fix_base_tag와 next_fix_tag가 함께 쓰는 전처리다. (숫자 셋, suffix 종류, v 접두, 플랫폼 suffix)를 돌려준다.
 
-    걸린 범위의 같은 갈래(major.minor) versionEndExcluding 값 e마다 e와 e-security-01을, 개별 버전(update -)으로 걸리면
-    그 버전의 -security-01을 후보로 둔다. 후보를 오름차순으로 judge_cpe에 다시 넣어 처음 patched가 되는 것이 답이다.
-    현재 태그의 v 접두와 플랫폼 suffix는 유지한다(-security-01-ubuntu 순서). 레지스트리는 보지 않는다.
+    버전이 아니거나 숫자가 셋이 아니거나 suffix가 불확실이면 None이다.
     """
     tv = tag_version(tag)
     if tv is None:
@@ -1274,8 +1333,20 @@ def fix_base_tag(tag: str, matches: list, cpe: str) -> str | None:
     kind = suffix_kind(suffix)
     if kind == "uncertain" or len(nums) != 3:
         return None
-    platform = next((s for s in PLATFORM_SUFFIXES if suffix.endswith(s)), "")
-    prefix = "v" if tag.startswith("v") else ""
+    return nums, kind, "v" if tag.startswith("v") else "", next((s for s in PLATFORM_SUFFIXES if suffix.endswith(s)), "")
+
+
+def fix_base_tag(tag: str, matches: list, cpe: str) -> str | None:
+    """vulnerable로 판정된 태그의 수정 기준 태그를 돌려준다. 없으면 None이다.
+
+    걸린 범위의 같은 갈래(major.minor) versionEndExcluding 값 e마다 e와 e-security-01을, 개별 버전(update -)으로 걸리면
+    그 버전의 -security-01을 후보로 둔다. 후보를 오름차순으로 judge_cpe에 다시 넣어 처음 patched가 되는 것이 답이다.
+    현재 태그의 v 접두와 플랫폼 suffix는 유지한다(-security-01-ubuntu 순서). 레지스트리는 보지 않는다.
+    """
+    parts = _pinned_tag_parts(tag)
+    if parts is None:
+        return None
+    nums, kind, prefix, platform = parts
     bases: set = set()  # (기준 버전, 기준 버전 자체도 후보인가)
     for it in (_parse_cpe_match(m) for m in _product_matches(matches, cpe)):
         if _eval_item(it, nums, kind) != "in":
@@ -1292,6 +1363,43 @@ def fix_base_tag(tag: str, matches: list, cpe: str) -> str | None:
             if judge_cpe(cand, matches, cpe)[0] == "patched":
                 return cand
     return None
+
+
+def next_fix_tag(tag: str, matches: list, cpe: str) -> str | None:
+    """같은 갈래에 수정 기준이 없을 때 NVD가 말하는 다음 수정 기준 태그를 돌려준다. 없으면 None이다.
+
+    이 제품 범위 항목의 versionEndExcluding 값 가운데 숫자 셋이고 현재 버전보다 큰 것을 갈래와 상관없이 오름차순으로 본다.
+    값 e마다 e와 e-security-01을 후보로 두고 judge_cpe가 처음 patched로 보는 것이 답이다(undecided나 unknown은 다음 후보로 넘어간다).
+    현재 태그의 v 접두와 플랫폼 suffix는 유지한다. 레지스트리는 보지 않는다.
+    """
+    parts = _pinned_tag_parts(tag)
+    if parts is None:
+        return None
+    nums, _kind, prefix, platform = parts
+    ends: set = set()
+    for it in (_parse_cpe_match(m) for m in _product_matches(matches, cpe)):
+        e = it["bounds"].get("versionEndExcluding") if it["kind"] == "range" else None
+        if e is not None and len(e) == 3 and _cmp(e, nums) > 0:
+            ends.add(e)
+    for e in sorted(ends):
+        for secure in (False, True):
+            cand = prefix + ".".join(str(x) for x in e) + ("-security-01" if secure else "") + platform
+            if judge_cpe(cand, matches, cpe)[0] == "patched":
+                return cand
+    return None
+
+
+def fix_note_for(tag: str, matches: list, cpe: str) -> str:
+    """수정 기준을 찾지 못한 까닭을 나눈다. 현재 버전이 든 범위 가운데 끝 경계가 없는 것이 있으면 open_ended이고 그 밖은 unknown이다."""
+    tv = tag_version(tag)
+    if tv is None:
+        return "unknown"
+    kind = suffix_kind(tv[1])
+    for it in (_parse_cpe_match(m) for m in _product_matches(matches, cpe)):
+        if (it["kind"] == "range" and "versionEndExcluding" not in it["bounds"] and "versionEndIncluding" not in it["bounds"]
+                and _eval_item(it, tv[0], kind) == "in"):
+            return "open_ended"
+    return "unknown"
 
 
 def judge_cpe(version_text: str, matches: list, cpe: str, truncated: bool = False) -> tuple:
@@ -1435,13 +1543,22 @@ def container_node_verdicts(it: dict, client: NvdClient, images: dict, software:
             fix = None
             if state == "vulnerable" and pinned and entry and isinstance(entry.get("cpe"), list):
                 fix = fix_base_tag(version_text, entry["cpe"], probe["cpe"])
+            fix_next = fix_scope = fix_note = None  # 수정판이 없을 때 공지 안내에 쓴다. 태그 변경 조건(retag)에는 쓰지 않는다.
+            if state == "vulnerable" and pinned and entry and isinstance(entry.get("cpe"), list) and fix is None:
+                fix_next = next_fix_tag(version_text, entry["cpe"], probe["cpe"])
+                if fix_next:
+                    cur_n, nxt_n = tv[0], tag_version(fix_next)[0]
+                    fix_scope = "branch" if nxt_n[:2] == cur_n[:2] else ("minor" if nxt_n[:1] == cur_n[:1] else "major")
+                else:
+                    fix_note = fix_note_for(version_text, entry["cpe"], probe["cpe"])
             fix_tv = tag_version(fix) if fix else None
             retag = bool(fix_tv and tv and fix_tv[0][:2] == tv[0][:2] and n == SETTINGS["local_node"]
                          and c.get("status") in IMAGE_OK and c.get("project") and c.get("service"))
             rows.append({"name": str(c.get("name", "")), "project": str(c.get("project", "")),
                          "service": str(c.get("service", "")), "image": c["image"], "version": version_text,
                          "state": state, "pinned": pinned,
-                         "fix": fix, "retag": retag, "reason": reason, "affected_max": amax, "patched_by": info["patched_by"],
+                         "fix": fix, "retag": retag, "fix_next": fix_next, "fix_scope": fix_scope, "fix_note": fix_note,
+                         "reason": reason, "affected_max": amax, "patched_by": info["patched_by"],
                          "security_tag": info["security_tag"], "product": probe["software"],
                          "fix_base": info["fix_base"]})
         if not rows:
@@ -1464,11 +1581,21 @@ def apply_verdicts(items: list, versions: dict, client: NvdClient, images: dict 
 
     DSM 판정이 먼저 돈다. 그 뒤 images(images.json의 nodes)와 software가 있으면 컨테이너 판정을 더한다.
     컨테이너 경로는 항목 단위로 예외를 가둬 DSM 판정을 지우지 않는다.
+    client.want_refs가 참이면 맞은 항목마다 NVD 참고 링크를 advisories에 붙인다. 받지 못하면 [] 그대로이고 판정에는 영향이 없다.
     """
     for it in items:
         it["verdicts"] = {}
+        it["advisories"] = []
         if not it.get("matched"):
             continue
+        if getattr(client, "want_refs", False):
+            try:
+                e = client.entry(it["cve"], False)
+                refs = e.get("refs") if isinstance(e, dict) else None
+                if isinstance(refs, list):
+                    it["advisories"] = copy.deepcopy(refs)
+            except Exception as exc:
+                print("[verdict] %s 참고 링크를 붙이지 못했습니다. %s" % (it.get("cve"), safe_error(exc)), file=sys.stderr, flush=True)
         read = [n for n in it.get("nodes") or []
                 if isinstance(versions.get(n), dict) and versions[n].get("version") and versions[n].get("kind") in PROBE_KINDS]
         if read:
@@ -1492,6 +1619,7 @@ def refresh_verdicts(state_dir: Path, software: list | None = None, http=nvd_htt
     """장비 버전이나 컨테이너 조회 결과가 바뀌었을 때 받아 둔 kev.json의 판정만 다시 계산한다(KEV 목록은 다시 받지 않는다).
 
     NVD 조회는 잠금 밖에서 하고 쓰기 직전에 잠금 안에서 kev.json을 다시 읽어 cve별 verdicts만 바꿔 쓴다.
+    want_refs를 켜지 않으므로 kev.json의 advisories는 그대로 남는다.
     """
     data = read_json(state_dir / "kev.json")
     if not isinstance(data.get("items"), list):
@@ -1526,6 +1654,22 @@ def matched_software(vendor: str, product: str, software: list) -> list:
     return [sw for sw in software if any(word and word in hay for word in sw.get("match") or [])]
 
 
+def kev_vendor_links(notes) -> list:
+    """KEV notes에서 제조사 공지 주소를 최대 3개 뽑는다.
+
+    앞뒤 공백을 지우고 ;나 줄바꿈으로 나눈 조각 전체가 주소이거나 "이름표: 주소" 꼴일 때 주소만 꺼내 vendor_link로 거른다. 그 밖의 조각과 중복은 버린다.
+    """
+    out: list = []
+    for piece in re.split(r"\s*[;\n]\s*", notes.strip()) if isinstance(notes, str) else []:
+        if not piece:
+            continue
+        m = None if safe_url(piece) else re.fullmatch(r"[^:]+:\s*(\S+)", piece)
+        url = vendor_link(m.group(1) if m else piece)
+        if url and url not in out:
+            out.append(url)
+    return out[:KEV_LINKS_MAX]
+
+
 def build_kev(catalog: dict, software: list, today: datetime, days: int = KEV_DAYS) -> list:
     """KEV 목록에서 최근 days일에 추가된 항목만 골라 우리 제품과 맞춘다."""
     cutoff = (today - timedelta(days=days)).strftime("%Y-%m-%d")
@@ -1543,6 +1687,8 @@ def build_kev(catalog: dict, software: list, today: datetime, days: int = KEV_DA
         hits = matched_software(vendor, product, software)
         items.append({"cve": cve, "vendor": vendor, "product": product, "name": name,
                       "added": added, "matched": bool(hits), "probes": _probes_of(hits),
+                      "required_action": " ".join(str(v.get("requiredAction") or "").split())[:KEV_ACTION_MAX],
+                      "vendor_links": kev_vendor_links(v.get("notes")),
                       "os_package": any(sw.get("os_package") for sw in hits),
                       "nodes": sorted({n for sw in hits for n in sw.get("nodes") or [] if NODE_ID_RE.match(n)}),
                       "software": sorted({sw.get("name", "")[:NAME_MAX] for sw in hits})})
@@ -1569,12 +1715,13 @@ def cmd_kev(state_dir: Path = STATE_DIR, input_path: str | None = None, assets: 
     items = build_kev(catalog, assets["software"], today)
     try:
         apply_verdicts(items, read_json(state_dir / "versions.json").get("nodes") or {},
-                       NvdClient(state_dir, nvd, now, sleep), read_json(state_dir / "images.json").get("nodes") or {},
+                       NvdClient(state_dir, nvd, now, sleep, want_refs=True), read_json(state_dir / "images.json").get("nodes") or {},
                        assets["software"])
     except Exception as exc:  # 판정을 못 붙여도 KEV 목록은 쓴다.
         print("[kev] 장비 버전 판정을 붙이지 못했습니다. %s" % safe_error(exc), file=sys.stderr, flush=True)
         for it in items:
             it.setdefault("verdicts", {})
+            it.setdefault("advisories", [])
     with state_lock(state_dir):
         write_atomic(state_dir / "kev.json", {
             "generated_at": int(now()),

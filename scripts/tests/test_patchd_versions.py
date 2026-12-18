@@ -43,9 +43,11 @@ FIXED = ["7.2-64570-4", "7.2.1-69057-6", "7.2.2-72806-1"]
 CVE = "CVE-2024-10441"
 
 
-def nvd_body(cve=CVE, text=DESC, lang="en"):
-    return json.dumps({"vulnerabilities": [{"cve": {"id": cve, "descriptions": [
-        {"lang": "es", "value": "descripción"}, {"lang": lang, "value": text}]}}]}).encode()
+def nvd_body(cve=CVE, text=DESC, lang="en", references=None):
+    cve_obj = {"id": cve, "descriptions": [{"lang": "es", "value": "descripción"}, {"lang": lang, "value": text}]}
+    if references is not None:
+        cve_obj["references"] = references
+    return json.dumps({"vulnerabilities": [{"cve": cve_obj}]}).encode()
 
 
 class Clock:
@@ -511,12 +513,12 @@ class KevVerdictTest(unittest.TestCase):
     def http(self, status=200, body=None):
         def get(url, timeout=30):
             self.urls.append(url)
-            return status, nvd_body() if body is None else body
+            return status, nvd_body(cve=url.rsplit("=", 1)[1]) if body is None else body  # 물은 CVE의 본문을 돌려준다.
         return get
 
-    def run_kev(self, http=None):
+    def run_kev(self, http=None, catalog=None):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            rc = patchd.cmd_kev(self.sd, None, {"software": self.SOFTWARE}, fetch=lambda: self.CATALOG,
+            rc = patchd.cmd_kev(self.sd, None, {"software": self.SOFTWARE}, fetch=lambda: catalog or self.CATALOG,
                                 now=lambda: int(KST_1030), nvd=http or self.http(), sleep=lambda s: None)
         self.assertEqual(rc, 0)
         return json.loads((self.sd / "kev.json").read_text())
@@ -544,24 +546,31 @@ class KevVerdictTest(unittest.TestCase):
         self.assertEqual(items[CVE]["verdicts"]["nas"]["state"], "unknown")
         self.assertEqual(items[CVE]["verdicts"]["nas"]["fixed"], [])
 
-    def test_only_cves_with_a_read_node_ask_nvd(self):
+    def test_only_matched_cves_ask_nvd(self):
         self.put_versions()
         items = {i["cve"]: i for i in self.run_kev()["items"]}
-        self.assertEqual(len(self.urls), 1)
-        self.assertTrue(self.urls[0].endswith(CVE))
+        # 맞은 항목은 참고 링크 때문에 NVD를 한 번씩 부른다. 맞지 않은 항목은 부르지 않는다.
+        self.assertEqual(sorted(u.rsplit("=", 1)[1] for u in self.urls), ["CVE-2024-10441", "CVE-2026-0001"])
         self.assertEqual(items["CVE-2026-0001"]["verdicts"], {})  # web1은 버전을 읽지 않았다.
         self.assertEqual(items["CVE-2026-0002"]["verdicts"], {})
+        self.assertEqual(items["CVE-2026-0002"]["advisories"], [])
 
-    def test_no_versions_means_no_request(self):
+    def test_no_versions_means_no_verdict_and_no_request_without_want_refs(self):
         items = self.run_kev()["items"]
-        self.assertEqual(self.urls, [])
         self.assertTrue(all(i["verdicts"] == {} for i in items))
+        self.assertEqual(sorted(u.rsplit("=", 1)[1] for u in self.urls), ["CVE-2024-10441", "CVE-2026-0001"])  # 링크만 받는다.
+        self.urls.clear()
+        client = patchd.NvdClient(self.sd, self.http(), lambda: KST_1030, lambda s: None)  # want_refs 없이는 아무것도 묻지 않는다.
+        built = patchd.build_kev(self.CATALOG, self.SOFTWARE, datetime(2026, 11, 30, tzinfo=timezone.utc))
+        patchd.apply_verdicts(built, {}, client)
+        self.assertEqual(self.urls, [])
+        self.assertTrue(all(i["verdicts"] == {} and i["advisories"] == [] for i in built))
 
     def test_failed_version_read_is_not_a_verdict(self):
         (self.sd / "versions.json").write_text(json.dumps({"nodes": {"nas": {
             "kind": "synology_dsm", "version": "", "read_at": None, "error": "RuntimeError: ssh 종료 코드 255"}}}))
-        self.assertTrue(all(i["verdicts"] == {} for i in self.run_kev()["items"]))
-        self.assertEqual(self.urls, [])
+        self.assertTrue(all(i["verdicts"] == {} for i in self.run_kev()["items"]))  # 판정은 없고 링크만 받는다.
+        self.assertEqual(sorted(u.rsplit("=", 1)[1] for u in self.urls), ["CVE-2024-10441", "CVE-2026-0001"])
 
     def test_nvd_failure_keeps_kev_and_marks_unknown(self):
         self.put_versions()
@@ -573,7 +582,75 @@ class KevVerdictTest(unittest.TestCase):
         self.put_versions()
         self.run_kev()
         self.run_kev()
-        self.assertEqual(len(self.urls), 1)
+        self.assertEqual(len(self.urls), 2)  # 맞은 두 CVE를 한 번씩만 받는다.
+
+    GUIDED = {"catalogVersion": "c", "vulnerabilities": [
+        {"cveID": CVE, "vendorProject": "Synology", "product": "DiskStation Manager (DSM)", "dateAdded": "2026-11-20",
+         "requiredAction": "Apply  updates\n per vendor instructions.",
+         "notes": "https://vendor.example/adv ; BOD 26-04: https://www.cisa.gov/x ; https://nvd.nist.gov/vuln/detail/" + CVE}]}
+    REFS = [{"url": "https://vendor.example/adv", "source": "s", "tags": ["Vendor Advisory"]},
+            {"url": "https://vendor.example/mit", "source": "s", "tags": ["Mitigation", "Patch"]},
+            {"url": "https://other.example/patch", "source": "s", "tags": ["Patch"]}]
+
+    def test_cmd_kev_writes_guidance_fields(self):
+        self.put_versions("7.2.2-72806-0")
+        item = self.run_kev(self.http(200, nvd_body(references=self.REFS)), self.GUIDED)["items"][0]
+        self.assertEqual(item["required_action"], "Apply updates per vendor instructions.")
+        self.assertEqual(item["vendor_links"], ["https://vendor.example/adv"])
+        self.assertEqual(item["advisories"], [{"url": "https://vendor.example/mit", "mitigation": True},
+                                              {"url": "https://vendor.example/adv", "mitigation": False}])
+        self.assertEqual(item["verdicts"]["nas"]["state"], "vulnerable")
+        self.assertEqual(len(self.urls), 1)  # 설명과 링크가 같은 요청 한 번으로 끝난다.
+        cached = json.loads((self.sd / "nvd-cache.json").read_text())["cves"][CVE]
+        self.assertEqual(cached["refs"], item["advisories"])
+
+    def test_cmd_kev_nvd_failure_gives_empty_advisories_and_one_request(self):
+        self.put_versions("7.2.2-72806-0")
+        data = self.run_kev(self.http(503, b""), self.GUIDED)
+        item = data["items"][0]
+        self.assertEqual(item["advisories"], [])
+        self.assertEqual(item["vendor_links"], ["https://vendor.example/adv"])  # KEV 쪽 값은 NVD와 상관없이 남는다.
+        self.assertEqual(item["verdicts"]["nas"]["state"], "unknown")
+        self.assertEqual(len(self.urls), 1)  # 판정용 설명과 링크 조회가 같은 CVE를 두 번 부르지 않는다.
+
+    def test_cmd_kev_unmatched_item_has_empty_advisories(self):
+        item = {i["cve"]: i for i in self.run_kev()["items"]}["CVE-2026-0002"]
+        self.assertEqual((item["advisories"], item["required_action"], item["vendor_links"]), ([], "", []))
+        self.assertNotIn("CVE-2026-0002", "".join(self.urls))
+
+    def test_cmd_kev_verdict_failure_still_sets_advisories(self):
+        with mock.patch.object(patchd, "apply_verdicts", side_effect=RuntimeError("boom")):
+            items = self.run_kev(catalog=self.GUIDED)["items"]
+        self.assertEqual((items[0]["verdicts"], items[0]["advisories"]), ({}, []))
+        self.assertEqual(items[0]["vendor_links"], ["https://vendor.example/adv"])
+
+    def test_apply_verdicts_without_want_refs_attribute(self):
+        class Plain:  # want_refs 속성이 없는 가짜 client다.
+            def description(self, cve):
+                return None
+
+            def entry(self, cve, need_cpe=True):
+                raise AssertionError("묻지 않아야 한다")
+        items = [{"cve": CVE, "matched": True, "nodes": ["nas"]}]
+        patchd.apply_verdicts(items, {}, Plain())
+        self.assertEqual((items[0]["verdicts"], items[0]["advisories"]), ({}, []))
+
+    def test_apply_verdicts_advisory_error_is_contained(self):
+        class Boom:
+            want_refs = True
+
+            def description(self, cve):
+                return DESC
+
+            def entry(self, cve, need_cpe=True):
+                raise RuntimeError("nvd down")
+        items = [{"cve": CVE, "matched": True, "nodes": ["nas"]}]
+        versions = {"nas": {"kind": "synology_dsm", "version": "7.2.2-72806-9", "read_at": 5}}
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            patchd.apply_verdicts(items, versions, Boom())
+        self.assertEqual(items[0]["advisories"], [])
+        self.assertEqual(items[0]["verdicts"]["nas"]["state"], "patched")  # 판정은 그대로 붙는다.
+        self.assertIn("참고 링크를 붙이지 못했습니다", err.getvalue())
 
     def test_refresh_verdicts_after_version_change(self):
         self.put_versions("7.2.2-72806-0")
@@ -645,9 +722,11 @@ def grafana_matches():
     return [cpe_range(r) for r in GRANGES] + [cpe_single(v) for v in GINDIVIDUAL]
 
 
-def grafana_body(matches=None, cve=GCVE, configurations=True):
+def grafana_body(matches=None, cve=GCVE, configurations=True, references=None):
     matches = grafana_matches() if matches is None else matches
     cve_obj = {"id": cve, "descriptions": [{"lang": "en", "value": GDESC}]}
+    if references is not None:
+        cve_obj["references"] = references
     if configurations:
         cve_obj["configurations"] = [{"nodes": [{"operator": "OR", "negate": False, "cpeMatch": matches}]}]
     return json.dumps({"vulnerabilities": [{"cve": cve_obj}]}).encode()
@@ -693,9 +772,132 @@ class ParseSoftwareImagesTest(unittest.TestCase):
                                            "nodes": ["hub1"]}])
 
 
+class KevGuidanceBuildTest(unittest.TestCase):
+    """build_kev가 requiredAction과 notes에서 required_action과 vendor_links를 만든다."""
+
+    def build(self, **fields):
+        v = {"cveID": "CVE-2026-1234", "vendorProject": "V", "product": "P", "dateAdded": "2026-12-10"}
+        v.update(fields)
+        return patchd.build_kev({"vulnerabilities": [v]}, [], datetime(2026, 12, 15, tzinfo=timezone.utc))[0]
+
+    def links(self, notes):
+        return self.build(notes=notes)["vendor_links"]
+
+    def test_required_action_is_squeezed_and_cut(self):
+        self.assertEqual(self.build(requiredAction="Apply  updates\n per\tvendor   instructions.")["required_action"],
+                         "Apply updates per vendor instructions.")
+        self.assertEqual(len(self.build(requiredAction="a" * 500)["required_action"]), 400)
+        self.assertEqual(self.build(requiredAction="a" * 400)["required_action"], "a" * 400)
+        self.assertEqual(self.build()["required_action"], "")
+        self.assertEqual(self.build(requiredAction=None)["required_action"], "")
+        self.assertEqual(self.build(requiredAction="  \n ")["required_action"], "")
+
+    def test_plain_and_labelled_pieces(self):
+        self.assertEqual(self.links("https://a.example/x ; https://b.example/y"), ["https://a.example/x", "https://b.example/y"])
+        self.assertEqual(self.links("Vendor advisory: https://a.example/adv"), ["https://a.example/adv"])
+        self.assertEqual(self.links("https://a.example/x;https://b.example/y"), ["https://a.example/x", "https://b.example/y"])
+        self.assertEqual(self.links("https://a.example/x ;; ; https://b.example/y ; "), ["https://a.example/x", "https://b.example/y"])
+        self.assertEqual(self.links("https://a.example/x ;\n"), ["https://a.example/x"])  # 구분자 뒤 줄바꿈은 빈 조각이다.
+        self.assertEqual(self.links("https://a.example/p?q=1&r=2#f ; https://c.example:8443/z"),
+                         ["https://a.example/p?q=1&r=2#f", "https://c.example:8443/z"])
+
+    def test_outer_spaces_and_newlines_split_pieces(self):
+        self.assertEqual(self.links(" https://a.example/x ; https://b.example/y "), ["https://a.example/x", "https://b.example/y"])
+        self.assertEqual(self.links("https://a.example/x\nhttps://b.example/y ; https://c.example"),
+                         ["https://a.example/x", "https://b.example/y", "https://c.example"])
+
+    def test_host_needs_dotted_labels(self):
+        for url in ("https://.", "https://-/", "https://a..b/", "https://localhost/x", "https:///x"):
+            self.assertIsNone(patchd.safe_url(url), url)
+        self.assertEqual(patchd.safe_url("https://a.example/x"), ("https://a.example/x", "a.example"))
+
+    def test_missing_or_odd_notes(self):
+        self.assertEqual(self.build()["vendor_links"], [])
+        self.assertEqual(self.links(None), [])
+        self.assertEqual(self.links(""), [])
+        self.assertEqual(self.links(["https://a.example/x"]), [])
+        self.assertEqual(self.links("See the vendor site"), [])  # URL이 아닌 글자만 있는 조각은 버린다.
+        self.assertEqual(self.links("See vendor: not a url"), [])
+
+    def test_cisa_and_nvd_are_excluded(self):
+        for url in ("https://www.cisa.gov/directive", "https://cisa.gov/x", "https://sub.www.cisa.gov/x", "https://nvd.nist.gov/vuln/detail/CVE-1-1",
+                    "https://NVD.NIST.GOV/x", "https://WWW.CISA.GOV/x", "https://www.cisa.gov./x", "https://nvd.nist.gov./x"):
+            self.assertEqual(self.links(url), [], url)
+        self.assertEqual(self.links("https://a.example/x ; BOD 26-04: https://www.cisa.gov/directive ; https://nvd.nist.gov/vuln/detail/CVE-1-1"),
+                         ["https://a.example/x"])
+        self.assertEqual(self.links("https://evilcisa.gov/x ; https://cisa.gov.evil.example/y ; https://nvd.nist.gov.evil.example/z"),
+                         ["https://evilcisa.gov/x", "https://cisa.gov.evil.example/y", "https://nvd.nist.gov.evil.example/z"])
+
+    def test_unsafe_urls_are_rejected(self):
+        bad = ["http://a.example/x", "javascript:alert(1)", "HTTPS://a.example/x", "ftp://a.example/x", "https://", "https:///x",
+               "https://a.example/" + "a" * 300, 'https://a.example/x"y', "https://a.example/x y",
+               "https://a.example/<x>", "https://a.example/x'y", "https://a.example/x`y", "https://a.example/x\\y",
+               "https://a_b.example/x", "https://u@a.example/x", "https://a.example:/x", "https://a.example:123456/x"]
+        for url in bad:
+            self.assertEqual(self.links(url), [], repr(url))
+            self.assertEqual(self.links("Label: " + url), [], repr(url))
+        self.assertEqual(self.links("https://a.example/" + "a" * 282), ["https://a.example/" + "a" * 282])  # 300자는 통과한다.
+        self.assertEqual(self.links("https://a.example/" + "a" * 283), [])
+        # 줄바꿈은 notes에서 조각을 나누는 구분자다. 주소 하나만 볼 때는 줄바꿈이 든 주소를 거절한다.
+        for url in ("https://a.example/x\ny", "https://a.example/x\n"):
+            self.assertIsNone(patchd.safe_url(url), repr(url))
+        self.assertEqual(self.links("https://a.example/x\ny"), ["https://a.example/x"])
+
+    def test_duplicates_and_cap(self):
+        self.assertEqual(self.links("https://a.example/x ; https://a.example/x ; Adv: https://a.example/x"), ["https://a.example/x"])
+        many = " ; ".join("https://a.example/%d" % i for i in range(6))
+        self.assertEqual(self.links(many), ["https://a.example/%d" % i for i in range(3)])
+
+    def test_safe_url_returns_url_and_normalized_host(self):
+        self.assertEqual(patchd.safe_url("https://WWW.Example.com./x"), ("https://WWW.Example.com./x", "www.example.com"))
+        self.assertEqual(patchd.safe_url("https://a.example:8443"), ("https://a.example:8443", "a.example"))
+        for bad in (None, 5, "", "https://a.example/x\n", "http://a.example"):
+            self.assertIsNone(patchd.safe_url(bad), repr(bad))
+
+
 class FetchNvdRecordTest(unittest.TestCase):
     def fetch(self, body):
         return patchd.fetch_nvd_record(GCVE, lambda url, timeout=30: (200, body))
+
+    def refs(self, references):
+        return self.fetch(grafana_body(references=references))["refs"]
+
+    @staticmethod
+    def ref(url, *tags):
+        return {"url": url, "source": "nvd@example", "tags": list(tags)}
+
+    def test_refs_keep_only_vendor_advisory_and_mitigation(self):
+        got = self.refs([self.ref("https://a.example/1", "Vendor Advisory"), self.ref("https://a.example/2", "Patch"),
+                         self.ref("https://a.example/3", "Mitigation"), self.ref("https://a.example/4"),
+                         self.ref("https://a.example/5", "Third Party Advisory", "Vendor Advisory"),
+                         {"url": "https://a.example/6", "tags": "Mitigation"}, {"url": "https://a.example/7"}, "junk"])
+        self.assertEqual(got, [{"url": "https://a.example/3", "mitigation": True}, {"url": "https://a.example/1", "mitigation": False},
+                               {"url": "https://a.example/5", "mitigation": False}])
+
+    def test_refs_put_mitigation_first_and_keep_order_otherwise(self):
+        got = self.refs([self.ref("https://a.example/v1", "Vendor Advisory"), self.ref("https://a.example/m1", "Mitigation"),
+                         self.ref("https://a.example/v2", "Vendor Advisory"), self.ref("https://a.example/m2", "Vendor Advisory", "Mitigation")])
+        self.assertEqual([r["url"].rsplit("/", 1)[1] for r in got], ["m1", "m2", "v1", "v2"])
+        self.assertEqual([r["mitigation"] for r in got], [True, True, False, False])
+
+    def test_refs_cap_is_five_after_sorting(self):
+        refs = [self.ref("https://a.example/v%d" % i, "Vendor Advisory") for i in range(4)] + \
+               [self.ref("https://a.example/m%d" % i, "Mitigation") for i in range(3)]
+        got = self.refs(refs)
+        self.assertEqual([r["url"].rsplit("/", 1)[1] for r in got], ["m0", "m1", "m2", "v0", "v1"])
+
+    def test_refs_apply_url_rules_and_dedupe(self):
+        got = self.refs([self.ref("http://a.example/http", "Vendor Advisory"), self.ref("https://nvd.nist.gov/x", "Vendor Advisory"),
+                         self.ref("https://www.cisa.gov/x", "Mitigation"), self.ref('https://a.example/q"', "Vendor Advisory"),
+                         self.ref("https://a.example/" + "a" * 300, "Vendor Advisory"), self.ref("javascript:alert(1)", "Mitigation"),
+                         self.ref("https://a.example/ok", "Vendor Advisory"), self.ref("https://a.example/ok", "Vendor Advisory"),
+                         self.ref("https://evilcisa.gov/x", "Vendor Advisory"), {"tags": ["Mitigation"]}, self.ref(5, "Mitigation")])
+        self.assertEqual(got, [{"url": "https://a.example/ok", "mitigation": False}, {"url": "https://evilcisa.gov/x", "mitigation": False}])
+
+    def test_refs_empty_without_references(self):
+        self.assertEqual(self.fetch(grafana_body())["refs"], [])
+        self.assertEqual(self.refs([]), [])
+        self.assertEqual(self.fetch(grafana_body(references=None, configurations=False))["refs"], [])
 
     def test_description_and_ranges(self):
         rec = self.fetch(grafana_body())
@@ -705,6 +907,7 @@ class FetchNvdRecordTest(unittest.TestCase):
                                          "versionStartIncluding": "11.2.0", "versionEndExcluding": "11.2.9"})
         self.assertEqual(rec["cpe"][-1], {"criteria": "cpe:2.3:a:grafana:grafana:12.0.0:-:*:*:*:*:*:*"})
         self.assertNotIn("truncated", rec)
+        self.assertEqual(rec["refs"], [])
         self.assertEqual(patchd.fetch_nvd(GCVE, lambda url, timeout=30: (200, grafana_body())), GDESC)
 
     def test_keeps_only_vulnerable_matches(self):
@@ -740,11 +943,14 @@ class NvdRecordCacheTest(unittest.TestCase):
     def tearDown(self):
         self.td.cleanup()
 
-    def client(self, status=200, body=None):
+    def client(self, status=200, body=None, **kw):
         def http(url, timeout=30):
             self.urls.append(url)
             return status, grafana_body() if body is None else body
-        return patchd.NvdClient(self.sd, http, self.clock.now, self.clock.sleep)
+        return patchd.NvdClient(self.sd, http, self.clock.now, self.clock.sleep, **kw)
+
+    def put_cache(self, **entry):
+        (self.sd / "nvd-cache.json").write_text(json.dumps({"cves": {GCVE: dict({"fetched_at": 1_800_000_000, "description": "old"}, **entry)}}))
 
     def cache(self):
         return json.loads((self.sd / "nvd-cache.json").read_text())["cves"]
@@ -772,6 +978,72 @@ class NvdRecordCacheTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.client(503, b"").record(GCVE), ("old", None))
             self.assertEqual(self.client(503, b"").record("CVE-2025-00001"), (None, None))
+
+    def test_failure_is_tried_once_per_client(self):
+        c = self.client(503, b"")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertIsNone(c.entry(GCVE, False))
+            self.assertIsNone(c.entry(GCVE, False))
+            self.assertIsNone(c.entry(GCVE, True))
+            self.assertIsNone(c.description(GCVE))
+            self.assertEqual(c.record(GCVE), (None, None))
+        self.assertEqual(len(self.urls), 1)
+        self.assertEqual(out.getvalue().count("[nvd]"), 1)  # 다시 받지 않으니 안내도 한 번이다.
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(self.client(503, b"").description(GCVE))  # 새 인스턴스는 다시 시도한다.
+        self.assertEqual(len(self.urls), 2)
+
+    def test_failure_with_stale_cache_returns_old_without_retry(self):
+        self.put_cache(fetched_at=1_800_000_000 - 8 * 24 * 3600, cpe=[], refs=[])
+        c = self.client(503, b"")
+        with contextlib.redirect_stdout(io.StringIO()):
+            for _ in range(3):
+                self.assertEqual(c.entry(GCVE, False)["description"], "old")
+            self.assertEqual(c.description(GCVE), "old")
+        self.assertEqual(len(self.urls), 1)
+
+    def test_success_is_also_tried_once_and_then_served_from_cache(self):
+        c = self.client()
+        c.entry(GCVE, True)
+        c.entry(GCVE, True)
+        c.description(GCVE)
+        self.assertEqual(len(self.urls), 1)
+        self.clock.sleep(8 * 24 * 3600)  # 캐시가 낡아도 같은 인스턴스는 이미 시도한 CVE를 다시 받지 않는다.
+        self.assertEqual(c.entry(GCVE, False)["description"], GDESC)
+        self.assertEqual(len(self.urls), 1)
+        self.client().entry(GCVE, False)  # 새 인스턴스는 TTL을 다시 본다.
+        self.assertEqual(len(self.urls), 2)
+
+    def test_want_refs_refetches_entry_without_refs(self):
+        self.put_cache(cpe=[])
+        self.assertEqual(self.client().entry(GCVE, False)["description"], "old")  # 거짓이면 refs 유무는 신선도에 영향이 없다.
+        self.assertEqual(self.client().entry(GCVE, True)["description"], "old")
+        self.assertEqual(self.urls, [])
+        e = self.client(want_refs=True).entry(GCVE, False)
+        self.assertEqual((e["description"], e["refs"], len(self.urls)), (GDESC, [], 1))
+        self.client(want_refs=True).entry(GCVE, False)  # 이제 refs 키가 있으니(빈 목록이어도) 다시 받지 않는다.
+        self.assertEqual(len(self.urls), 1)
+        self.assertEqual(self.cache()[GCVE]["refs"], [])
+
+    def test_want_refs_refetch_failure_keeps_old_entry_and_tries_once(self):
+        self.put_cache(cpe=[])
+        c = self.client(503, b"", want_refs=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(c.entry(GCVE, False)["description"], "old")
+            self.assertEqual(c.entry(GCVE, False)["description"], "old")
+        self.assertEqual(len(self.urls), 1)
+        self.assertNotIn("refs", self.cache()[GCVE])
+
+    def test_want_refs_keeps_refs_from_record(self):
+        refs = [{"url": "https://a.example/m", "source": "s", "tags": ["Mitigation"]}]
+        c = self.client(body=grafana_body(references=refs), want_refs=True)
+        self.assertEqual(c.entry(GCVE, False)["refs"], [{"url": "https://a.example/m", "mitigation": True}])
+        self.assertEqual(self.cache()[GCVE]["refs"], [{"url": "https://a.example/m", "mitigation": True}])
+
+    def test_default_client_has_want_refs_false(self):
+        self.assertFalse(self.client().want_refs)
+        self.assertTrue(self.client(want_refs=True).want_refs)
+        self.assertFalse(patchd.NvdClient(self.sd, lambda u, timeout=30: (200, b""), self.clock.now, self.clock.sleep).want_refs)
 
     def test_truncated_flag_is_cached(self):
         c = self.client(body=grafana_body([cpe_single("1.%d.0" % i) for i in range(1001)]))
@@ -962,6 +1234,77 @@ class JudgeCpeTest(unittest.TestCase):
         self.assertEqual(self.judge(v("4"), m)[0], "patched")
 
 
+class NextFixTagTest(unittest.TestCase):
+    """next_fix_tag: 같은 갈래에 수정 기준이 없을 때 NVD가 말하는 다음 수정 기준 태그다."""
+    P = "x:y"
+
+    def nft(self, tag, ranges, product=None):
+        return patchd.next_fix_tag(tag, [cpe_range(r, product or self.P) for r in ranges], product or self.P)
+
+    def test_same_branch_other_range(self):
+        ranges = [{"versionStartIncluding": "10.4.0", "versionEndIncluding": "10.4.3"},
+                  {"versionStartIncluding": "10.4.4", "versionEndExcluding": "10.4.6"}]
+        self.assertEqual(self.nft("10.4.1", ranges), "10.4.6")
+        self.assertIsNone(patchd.fix_base_tag("10.4.1", [cpe_range(r, self.P) for r in ranges], self.P))  # fix_base_tag로는 찾지 못하는 경우다.
+
+    def test_other_branches(self):
+        self.assertEqual(self.nft("13.0.2", [{"versionStartIncluding": "13.0.0", "versionEndExcluding": "13.1.4"}]), "13.1.4")
+        self.assertEqual(self.nft("13.0.2", [{"versionStartIncluding": "13.0.0", "versionEndExcluding": "14.0.0"}]), "14.0.0")
+        self.assertEqual(self.nft("13.0.2", [{"versionStartIncluding": "13.0.0", "versionEndExcluding": "13.1.4"},
+                                             {"versionStartIncluding": "14.0.0", "versionEndExcluding": "14.2.0"}]), "13.1.4")  # 가장 낮은 후보가 먼저다.
+
+    def test_no_end_excluding_means_none(self):
+        self.assertIsNone(self.nft("13.0.2", [{"versionStartIncluding": "13.0.0", "versionEndIncluding": "13.0.5"}]))  # Including 경계만 있다.
+        self.assertIsNone(self.nft("13.0.2", [{"versionStartIncluding": "13.0.0"}]))  # 열린 범위다.
+        self.assertIsNone(self.nft("13.0.2", []))
+        other = [cpe_range({"versionEndExcluding": "13.0.4"}, "other:thing")]
+        self.assertIsNone(patchd.next_fix_tag("13.0.2", other, self.P))  # 다른 제품 항목은 보지 않는다.
+
+    def test_undecided_candidates_are_skipped(self):
+        ranges = [{"versionStartIncluding": "5.0.0", "versionEndExcluding": "5.0.3"},
+                  {"versionStartIncluding": "5.0.5", "versionEndIncluding": "5.0.7"},
+                  {"versionStartIncluding": "6.0.0", "versionEndExcluding": "6.1.0"}]
+        matches = [cpe_range(r, self.P) for r in ranges]
+        self.assertEqual(patchd.judge_cpe("5.0.3", matches, self.P)[0], "unknown")  # 5.0.3은 같은 갈래에 EndIncluding이 남아 정해지지 않는다.
+        self.assertEqual(patchd.judge_cpe("5.0.3-security-01", matches, self.P)[0], "unknown")
+        self.assertEqual(patchd.next_fix_tag("5.0.0", matches, self.P), "6.1.0")
+        only = ranges[:2]
+        self.assertIsNone(self.nft("5.0.0", only))  # 넘어갈 다음 후보가 없으면 None이다.
+
+    def test_two_number_bounds_are_ignored(self):
+        self.assertIsNone(self.nft("5.0.0", [{"versionEndExcluding": "6.1"}]))
+        self.assertEqual(self.nft("5.0.0", [{"versionEndExcluding": "6.1"}, {"versionEndExcluding": "7.0.0"}]), "7.0.0")
+        self.assertIsNone(self.nft("5.0.0", [{"versionEndExcluding": "7"}]))
+        self.assertIsNone(self.nft("5.0.0", [{"versionEndExcluding": "10.0.0.1"}]))  # 숫자 넷은 보지 않는다.
+
+    def test_values_not_above_current_are_ignored(self):
+        self.assertIsNone(self.nft("5.0.1", [{"versionEndExcluding": "4.0.0"}, {"versionEndExcluding": "5.0.1"}]))
+        self.assertEqual(self.nft("5.0.1", [{"versionEndExcluding": "4.0.0"}, {"versionStartIncluding": "5.0.0", "versionEndExcluding": "5.0.3"}]), "5.0.3")
+
+    def test_security_candidate(self):
+        # 개별 버전 11.6.1이 영향이라 11.6.1 자체는 수정판이 아니고 -security-01이 수정판이다.
+        cases = {"11.6.0": "11.6.1-security-01", "11.5.3": "11.5.4-security-01", "11.1.5": "11.2.9-security-01",
+                 "13.0.2": None, "11.6.1-security-01": None, "12.0.0": None}
+        for tag, want in cases.items():
+            self.assertEqual(patchd.next_fix_tag(tag, grafana_matches(), "grafana:grafana"), want, tag)
+
+    def test_platform_suffix_and_v_prefix_are_kept(self):
+        r = [{"versionEndExcluding": "5.2.1"}]
+        self.assertEqual(self.nft("5.2.0", r), "5.2.1")
+        self.assertEqual(self.nft("v5.2.0", r), "v5.2.1")
+        self.assertEqual(self.nft("5.2.0-alpine", r), "5.2.1-alpine")
+        self.assertEqual(self.nft("v5.2.0-ubuntu", r), "v5.2.1-ubuntu")
+        g = patchd.next_fix_tag("11.6.0-ubuntu", grafana_matches(), "grafana:grafana")
+        self.assertEqual(g, "11.6.1-security-01-ubuntu")  # 보안판 번호 뒤에 플랫폼 suffix가 온다.
+        self.assertEqual(patchd.next_fix_tag("v11.6.0", grafana_matches(), "grafana:grafana"), "v11.6.1-security-01")
+
+    def test_tags_that_cannot_be_judged(self):
+        r = [{"versionEndExcluding": "5.2.1"}]
+        for tag in ("latest", "", "5.2", "5.2.0-beta1", "5.2.0-rc1", "10.0.0.2", None, "5"):
+            self.assertIsNone(self.nft(tag, r), tag)
+        self.assertEqual(self.nft("5.2.0-security-01", [{"versionEndExcluding": "5.2.1"}]), "5.2.1")  # 보안판 태그는 계산한다.
+
+
 class ContainerVerdictTest(unittest.TestCase):
     SOFTWARE = [{"name": "Grafana", "match": ["grafana"], "nodes": ["hub1"], "os_package": False,
                  "images": ["grafana/grafana", "grafana/grafana-oss", "grafana/grafana-enterprise"], "cpe": "grafana:grafana"},
@@ -1012,7 +1355,8 @@ class ContainerVerdictTest(unittest.TestCase):
             "patched_by": "above_max", "security_tag": False,
             "containers": [{"name": "secdash-grafana-1", "project": "secdash", "service": "grafana",
                             "image": "grafana/grafana-oss:13.0.2", "version": "13.0.2", "state": "patched", "pinned": True,
-                            "fix": None, "retag": False, "reason": "NVD 영향 최대 버전 12.0.0보다 높음 (컨테이너 기준)", "affected_max": "12.0.0",
+                            "fix": None, "retag": False, "fix_next": None, "fix_scope": None, "fix_note": None,
+                            "reason": "NVD 영향 최대 버전 12.0.0보다 높음 (컨테이너 기준)", "affected_max": "12.0.0",
                             "patched_by": "above_max", "security_tag": False}]})
         self.assertEqual(len(self.urls), 1)
 
@@ -1049,6 +1393,61 @@ class ContainerVerdictTest(unittest.TestCase):
             self.assertEqual((moving["fix"], moving["retag"]), (None, False))
             digest = self.apply(self.images(self.container("grafana/grafana-oss:11.6.0@sha256:" + "a" * 64)))[node]["containers"][0]
             self.assertEqual((digest["fix"], digest["retag"]), (None, False))
+
+    def row(self, image, ranges=None, **kw):
+        body = grafana_body([cpe_range(r) for r in ranges]) if ranges is not None else None
+        (self.sd / "nvd-cache.json").unlink(missing_ok=True)  # 호출마다 다른 NVD 본문을 받는다.
+        return self.apply(self.images(self.container(image)), client=self.client(body=body, **kw))["hub1"]["containers"][0]
+
+    def test_fix_next_is_empty_when_fix_exists_or_not_vulnerable(self):
+        r = self.row("grafana/grafana-oss:11.6.0")
+        self.assertEqual((r["fix"], r["fix_next"], r["fix_scope"], r["fix_note"]), ("11.6.1-security-01", None, None, None))
+        for image in ("grafana/grafana-oss:13.0.2", "grafana/grafana-oss:11.1.5", "grafana/grafana-oss:latest",
+                      "grafana/grafana-oss:11.6.0@sha256:" + "a" * 64, "grafana/grafana-oss:11.6", "grafana/grafana-oss:11.6.1-beta1"):
+            r = self.row(image)
+            self.assertEqual((r["fix"], r["fix_next"], r["fix_scope"], r["fix_note"]), (None, None, None, None), image)
+
+    def test_fix_next_for_same_branch_other_range(self):
+        ranges = [{"versionStartIncluding": "10.4.0", "versionEndIncluding": "10.4.3"},
+                  {"versionStartIncluding": "10.4.4", "versionEndExcluding": "10.4.6"}]
+        r = self.row("grafana/grafana:10.4.1", ranges)
+        self.assertEqual((r["state"], r["fix"], r["retag"], r["fix_next"], r["fix_scope"], r["fix_note"]),
+                         ("vulnerable", None, False, "10.4.6", "branch", None))
+
+    def test_fix_scope_has_three_values(self):
+        # branch 값은 위의 같은 갈래 다른 범위 시험(10.4.6)이 확인한다.
+        minor = self.row("grafana/grafana:13.0.2", [{"versionStartIncluding": "13.0.0", "versionEndExcluding": "13.1.4"}])
+        self.assertEqual((minor["fix"], minor["retag"], minor["fix_next"], minor["fix_scope"], minor["fix_note"]), (None, False, "13.1.4", "minor", None))
+        major = self.row("grafana/grafana:13.0.2", [{"versionStartIncluding": "13.0.0", "versionEndExcluding": "14.0.0"}])
+        self.assertEqual((major["fix_next"], major["fix_scope"], major["fix_note"]), ("14.0.0", "major", None))
+        platform = self.row("grafana/grafana:v13.0.2-ubuntu", [{"versionStartIncluding": "13.0.0", "versionEndExcluding": "14.0.0"}])
+        self.assertEqual((platform["fix_next"], platform["fix_scope"]), ("v14.0.0-ubuntu", "major"))
+
+    def test_fix_note_unknown_and_open_ended(self):
+        incl = self.row("grafana/grafana:13.0.2", [{"versionStartIncluding": "13.0.0", "versionEndIncluding": "13.0.5"}])
+        self.assertEqual((incl["state"], incl["fix_next"], incl["fix_scope"], incl["fix_note"]), ("vulnerable", None, None, "unknown"))
+        openr = self.row("grafana/grafana:13.0.2", [{"versionStartIncluding": "13.0.0"}])
+        self.assertEqual((openr["state"], openr["fix_next"], openr["fix_scope"], openr["fix_note"]), ("vulnerable", None, None, "open_ended"))
+        mixed = self.row("grafana/grafana:13.0.2", [{"versionStartIncluding": "13.0.0"}, {"versionEndExcluding": "5.0.0"}])
+        self.assertEqual(mixed["fix_note"], "open_ended")
+        # 열린 범위가 있어도 현재 버전이 들지 않으면 open_ended가 아니다.
+        elsewhere = self.row("grafana/grafana:13.0.2", [{"versionStartIncluding": "14.0.0"}, {"versionStartIncluding": "13.0.0", "versionEndIncluding": "13.0.5"}])
+        self.assertEqual(elsewhere["fix_note"], "unknown")
+        (self.sd / "nvd-cache.json").unlink(missing_ok=True)
+        individual = self.apply(self.images(self.container("grafana/grafana:13.0.2")),
+                                client=self.client(body=grafana_body([cpe_single("13.0.2")])))["hub1"]["containers"][0]
+        self.assertEqual((individual["state"], individual["fix_next"], individual["fix_note"]), ("vulnerable", None, "unknown"))
+
+    def test_fix_next_does_not_change_retag(self):
+        with mock.patch.dict(patchd.SETTINGS, {"local_node": "hub1"}):
+            r = self.row("grafana/grafana:13.0.2", [{"versionStartIncluding": "13.0.0", "versionEndExcluding": "13.1.4"}])
+            self.assertEqual((r["fix_next"], r["fix"], r["retag"]), ("13.1.4", None, False))  # 버튼은 fix만 본다.
+            (self.sd / "nvd-cache.json").unlink(missing_ok=True)
+            node = self.apply(self.images(self.container("grafana/grafana:13.0.2")),
+                              client=self.client(body=grafana_body([cpe_range({"versionStartIncluding": "13.0.0", "versionEndExcluding": "13.1.4"})])))["hub1"]
+            self.assertEqual(sorted(k for k in node["containers"][0] if k.startswith("fix")), ["fix", "fix_next", "fix_note", "fix_scope"])
+            self.assertNotIn("fix_base", node["containers"][0])  # 노드 요약에서 빼는 키는 그대로다.
+            self.assertNotIn("product", node["containers"][0])
 
     def test_retag_needs_local_node_status_and_names(self):
         def row(local, **over):
@@ -1222,6 +1621,26 @@ class RefreshContainerVerdictTest(unittest.TestCase):
         self.refresh()
         self.assertEqual(self.kev()["items"][0]["verdicts"]["hub1"]["state"], "vulnerable")
         self.assertEqual(len(self.urls), 1)  # 범위는 캐시를 쓴다.
+
+    def test_refresh_keeps_guidance_fields_and_does_not_ask_for_refs(self):
+        advisories = [{"url": "https://a.example/m", "mitigation": True}]
+        self.write_kev([{"cve": GCVE, "vendor": "Grafana Labs", "product": "Grafana", "name": "x", "added": "2026-12-01",
+                         "matched": True, "nodes": ["hub1"], "software": ["Grafana"], "verdicts": {},
+                         "required_action": "Apply updates per vendor instructions.", "vendor_links": ["https://v.example/a"],
+                         "advisories": advisories}])
+        self.refresh()
+        item = self.kev()["items"][0]
+        self.assertEqual(item["verdicts"]["hub1"]["state"], "patched")
+        self.assertEqual(item["advisories"], advisories)  # 지워지지도 새로 받아 덮이지도 않는다.
+        self.assertEqual(item["vendor_links"], ["https://v.example/a"])
+        self.assertEqual(item["required_action"], "Apply updates per vendor instructions.")
+        self.assertEqual(len(self.urls), 1)  # 범위를 받는 요청뿐이다.
+        cached = json.loads((self.sd / "nvd-cache.json").read_text())["cves"][GCVE]
+        self.assertIn("refs", cached)  # 같은 응답이라 refs는 캐시에 들어가지만 kev.json의 advisories는 건드리지 않는다.
+
+    def test_refresh_does_not_add_advisories_to_old_items(self):
+        self.refresh()
+        self.assertNotIn("advisories", self.kev()["items"][0])  # 옛 kev.json 항목에 새로 만들지 않는다.
 
     def test_refresh_without_software_adds_no_container_verdict(self):
         patchd.refresh_verdicts(self.sd, [], self.http(), self.clock.now, self.clock.sleep)

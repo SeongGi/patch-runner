@@ -1146,6 +1146,8 @@ function probe(state) {
       buttons: (() => { let c = 0; walk(card, (n) => { if (n.tag === 'button') c += 1; }); return c; })(),
       buttonTexts: (() => { const t = []; walk(card, (n) => { if (n.tag === 'button') t.push(n.textContent); }); return t; })(),
       links: (() => { const t = []; walk(card, (n) => { if (n.tag === 'a') t.push(n.href); }); return t; })(),
+      anchors: (() => { const t = []; walk(card, (n) => { if (n.tag === 'a') t.push({ href: n.href, text: n.textContent, target: n.target, rel: n.rel }); }); return t; })(),
+      titled: (() => { const t = []; walk(card, (n) => { if (n.title !== undefined && n.tag !== 'button') t.push({ title: n.title, text: n.textContent }); }); return t; })(),
       vulnButtons: vulnButtons(card).map((b) => ({ text: b.textContent, disabled: b.disabled === true, title: b.title ?? '' })) };
   }) };
 }
@@ -2005,6 +2007,244 @@ class PageBehaviorTest(unittest.TestCase):
         now = 1_800_000_000
         cases = [{"kind": "stale", "state": page_state(now=now), "job": {"heartbeat": now - age}} for age in (170, 400, 480, 481, 700)]
         self.assertEqual(self.run_cases(cases), [False, False, False, True, True])
+
+
+    # 수정판이 없을 때의 공지 안내(CISA 권고 문장, 제조사 공지 링크, 다음 수정 기준)
+
+    def card(self, verdict, acks=None, **extra):
+        """kev 항목에 새 필드를 더해 hub1 카드를 그린다."""
+        kev = self.gkev(verdict)
+        kev["items"][0].update(extra)
+        over = {"images": self.gimages("grafana/grafana-oss:11.6.0"), "kev": kev}
+        if acks is not None:
+            over["acks"] = acks
+        return self.one("hub1", **over)
+
+    def open_card(self, **extra):
+        """열린 항목이다. 수정판(fix)이 있어 할 일 줄에는 공지 링크가 붙지 않으므로 링크는 펼친 곳의 공지 줄에서만 나온다."""
+        return self.card(self.cverdict("vulnerable", version="11.6.0", fix="11.6.1-security-01"), **extra)
+
+    def tidy(self, text):
+        """시험용 노드는 자식 사이에 공백을 끼워 합치므로 쉼표 앞 공백을 지운다."""
+        return self.flat(text).replace(" ,", ",")
+
+    def todo(self, d):
+        m = re.search(r"할 일: (.*?)(?: 우리 장비:|$)", self.tidy(d["text"]))
+        self.assertTrue(m, d["text"])
+        return m.group(1)
+
+    def links_of(self, d):
+        """NVD 기본 링크 둘(펼친 곳과 할 일 줄)을 뺀 공지 링크들이다."""
+        return [a for a in d["anchors"] if not a["href"].startswith("https://nvd.nist.gov/")]
+
+    # 권고 문장
+
+    def test_required_action_translations(self):
+        table = [
+            ("Apply updates per vendor instructions or discontinue use of the product if updates are unavailable.",
+             "제조사 안내대로 업데이트합니다. 업데이트가 없으면 제품 사용 중단을 권고합니다."),
+            ("Apply updates per vendor instructions.", "제조사 안내대로 업데이트합니다."),
+            ("Apply mitigations per vendor instructions, follow applicable BOD 22-01 guidance for cloud services, or discontinue use of the product if mitigations are unavailable.",
+             "제조사 안내대로 완화 조치를 적용합니다. 클라우드 서비스는 BOD 22-01 지침을 따르고 완화 방법이 없으면 제품 사용 중단을 권고합니다."),
+            ("Apply mitigations per vendor instructions or discontinue use of the product if mitigations are unavailable.",
+             "제조사 안내대로 완화 조치를 적용합니다. 완화 방법이 없으면 제품 사용 중단을 권고합니다."),
+            ("Apply mitigations in accordance with vendor instructions. Follow BOD 26-04 for federal agencies.",
+             "제조사 안내대로 완화 조치를 적용합니다. 미국 연방기관용 BOD 26-04 지침도 함께 안내합니다. 완화 방법이 없으면 제품 사용 중단을 권고합니다."),
+            ("The impacted product is end-of-life (EoL) and/or end-of-service (EoS). Users should discontinue utilization of the product. Other text.",
+             "지원이 끝난 제품입니다. 사용 중단을 권고합니다."),
+            ("The impacted product is end-of-life and may be in use.", "지원이 끝난 제품입니다. 아직 쓰고 있으면 연결을 끊으라고 권고합니다."),
+        ]
+        for original, ko in table:
+            d = self.open_card(required_action=original)
+            self.assertIn("CISA 권고: " + ko, self.flat(d["text"]), original)
+            self.assertNotIn("Apply", d["text"])
+            self.assertIn({"title": original, "text": "CISA 권고: " + ko}, d["titled"], original)
+
+    def test_required_action_other_text_is_kept_without_title(self):
+        d = self.open_card(required_action="Patch it now.")
+        self.assertIn("CISA 권고: Patch it now.", self.flat(d["text"]))
+        self.assertEqual([t for t in d["titled"] if t["text"].startswith("CISA 권고")], [])
+
+    def test_required_action_prefix_order_picks_the_longer_row_first(self):
+        d = self.open_card(required_action="Apply updates per vendor instructions or discontinue use of the product if updates are unavailable.")
+        self.assertNotIn("CISA 권고: 제조사 안내대로 업데이트합니다. 제품", d["text"])
+        self.assertEqual(d["text"].count("제품 사용 중단을 권고합니다"), 1)
+
+    # 링크 검사와 합치기
+
+    def notice(self, **extra):
+        return self.links_of(self.open_card(**extra))
+
+    def test_links_reject_unsafe_urls(self):
+        bad = ['https://a.example/x"y', "https://a.example/x y", "https://a.example/x\ny", "https://a.example/x\n", 'https://a.example/<b>',
+               "https://a.example/x'y", "https://a.example/x`y", "http://a.example/x", "javascript:alert(1)", "https://a.example/" + "a" * 300,
+               "ftp://a.example/x", "//a.example/x", "https://", "https://./x"]
+        self.assertEqual(self.notice(vendor_links=bad), [])
+        self.assertEqual(self.notice(advisories=[{"url": u, "mitigation": True} for u in bad]), [])
+        self.assertEqual(self.notice(vendor_links=["https://a.example/" + "a" * 282])[0]["href"], "https://a.example/" + "a" * 282)  # 300자는 통과한다.
+        self.assertEqual(self.notice(vendor_links=["https://a.example/" + "a" * 283]), [])
+        self.assertEqual(self.notice(vendor_links=["https://a.example/x\\y", "https://localhost/x", "https://a..b/x", "https://-/x"]), [])
+        self.assertEqual([a["text"] for a in self.notice(advisories=[{"url": "https://a.example/", "mitigation": "yes"}])], ["a.example"])
+
+    def test_links_exclude_nvd_and_cisa_hosts_but_keep_lookalikes(self):
+        urls = ["https://nvd.nist.gov/vuln/detail/CVE-1", "https://CISA.gov/x", "https://www.cisa.gov/x", "https://WWW.CISA.GOV./x",
+                "https://cisa.gov./x", "https://evilcisa.gov/x", "https://cisa.gov.evil.example/x", "https://notcisa.gov/x"]
+        got = [a["text"] for a in self.notice(vendor_links=urls)]
+        self.assertEqual(got, ["evilcisa.gov", "cisa.gov.evil.example", "notcisa.gov"])
+        d = self.open_card(vendor_links=urls)
+        self.assertEqual([a["href"] for a in d["anchors"] if a["href"] in urls],
+                         ["https://evilcisa.gov/x", "https://cisa.gov.evil.example/x", "https://notcisa.gov/x"])
+
+    def test_links_are_built_as_safe_anchors_with_host_text(self):
+        got = self.notice(vendor_links=["https://Vendor.Example.com./security/advisory?id=1", "https://b.example:8443/x"])
+        self.assertEqual(got, [
+            {"href": "https://Vendor.Example.com./security/advisory?id=1", "text": "vendor.example.com", "target": "_blank", "rel": "noopener noreferrer"},
+            {"href": "https://b.example:8443/x", "text": "b.example", "target": "_blank", "rel": "noopener noreferrer"}])
+
+    def test_links_dedupe_limit_and_mitigation_first(self):
+        d = self.open_card(
+            advisories=[{"url": "https://a.example/1", "mitigation": False}, {"url": "https://b.example/2", "mitigation": True},
+                        {"url": "https://c.example/3", "mitigation": False}, {"url": "https://a.example/1", "mitigation": True}],
+            vendor_links=["https://c.example/3", "https://d.example/4", "https://e.example/5", "https://f.example/6"])
+        got = [(a["href"], a["text"]) for a in self.links_of(d)]
+        self.assertEqual(got, [("https://b.example/2", "완화 방법(b.example)"), ("https://a.example/1", "완화 방법(a.example)"),
+                               ("https://c.example/3", "c.example"), ("https://d.example/4", "d.example"), ("https://e.example/5", "e.example")])
+        self.assertIn("공지: 완화 방법(b.example), 완화 방법(a.example), c.example, d.example, e.example", self.tidy(d["text"]))
+        self.assertNotIn("·", d["text"])
+
+    def test_links_limit_is_five_over_valid_ones_only(self):
+        bad = [{"url": "http://x.example/%d" % i, "mitigation": True} for i in range(3)]
+        good = [{"url": "https://h%d.example/" % i, "mitigation": False} for i in range(7)]
+        self.assertEqual(len(self.notice(advisories=bad + good)), 5)
+
+    def test_notice_line_only_when_a_link_survives(self):
+        text = self.flat(self.open_card(vendor_links=["http://a.example/x"], required_action="Patch it now.")["text"])
+        self.assertIn("CISA 권고: Patch it now.", text)
+        self.assertNotIn("공지:", text)
+        text = self.flat(self.open_card(vendor_links=["https://a.example/x"])["text"])
+        self.assertIn("공지: a.example", text)
+        self.assertNotIn("CISA 권고", text)
+        text = self.flat(self.open_card(required_action="   ")["text"])
+        self.assertNotIn("CISA 권고", text)
+
+    # 닫힌 항목과 옛 파일
+
+    FULL = {"required_action": "Apply updates per vendor instructions.", "vendor_links": ["https://a.example/x"],
+            "advisories": [{"url": "https://b.example/y", "mitigation": True}]}
+
+    def test_closed_items_have_no_guidance_or_notice_lines(self):
+        patched = self.card(self.cverdict("patched"), **self.FULL)
+        self.assertEqual(patched["vulns"], ["patched"])
+        acked = self.card(self.cverdict("vulnerable", version="11.6.0"), acks={"acks": {"hub1|CVE-2025-4123": {"at": 1_800_000_000 - 5, "email": "o@example.com"}}}, **self.FULL)
+        self.assertEqual(acked["vulns"], ["ack"])
+        for d in (patched, acked):
+            self.assertNotIn("CISA 권고", d["text"])
+            self.assertNotIn("공지:", d["text"])
+            self.assertEqual(self.links_of(d), [])
+        self.assertIn("CISA 권고", self.open_card(**self.FULL)["text"])
+
+    def test_old_kev_item_without_new_fields_renders_without_guidance(self):
+        d = self.row_card()
+        self.assertEqual(d["vulns"], ["open"])
+        self.assertNotIn("CISA 권고", d["text"])
+        self.assertNotIn("공지:", d["text"])
+        self.assertIn("image 태그를 12.0.0보다 높은 버전이나 같은 갈래의 수정판으로 바꾼 뒤 이미지 갱신을 누르세요.", self.flat(d["text"]))
+        d = self.hub1(None)  # 판정이 없는 항목도 마찬가지다.
+        self.assertNotIn("CISA 권고", d["text"])
+
+    def test_non_string_values_do_not_break_the_screen(self):
+        weird = [None, 0, 7, 1.5, True, [], {}, {"a": 1}, [1, None, {"x": 1}], "", " "]
+        for w in weird:
+            d = self.open_card(required_action=w, vendor_links=w, advisories=w)
+            self.assertEqual(d["vulns"], ["open"], w)
+            self.assertNotIn("공지:", d["text"], w)
+        d = self.open_card(required_action={"a": 1}, vendor_links=[1, None, {"url": "https://a.example/"}, ["https://b.example/"]],
+                           advisories=["https://c.example/", 5, None, {"url": 5, "mitigation": "yes"}, {"url": {"x": 1}}, {"mitigation": True}])
+        self.assertEqual(d["vulns"], ["open"])
+        self.assertNotIn("CISA 권고", d["text"])
+        self.assertNotIn("공지:", d["text"])
+        for w in weird:  # 컨테이너 행의 새 값도 같다.
+            v = self.cverdict("vulnerable", version="11.6.0")
+            v["containers"][0].update(fix_next=w, fix_scope=w, fix_note=w)
+            d = self.card(v)
+            self.assertEqual(d["vulns"], ["open"], w)
+            self.assertIn("image 태그를", d["text"], w)
+
+    # 할 일 줄
+
+    def row_card(self, version="11.6.0", extra_row=None, **row):
+        v = self.cverdict("vulnerable", version=version)
+        v["containers"][0].update(row)
+        return self.card(v, **(extra_row or {}))
+
+    def test_todo_with_fix_keeps_the_existing_sentence(self):
+        d = self.row_card(fix="11.6.1-security-01", fix_next="12.1.0", fix_scope="minor", fix_note="open_ended",
+                          extra_row=dict(vendor_links=["https://a.example/x"]))
+        self.assertEqual(self.todo(d), "secdash 프로젝트 compose 파일에서 grafana 서비스의 image 태그를 11.6.1-security-01로 바꾼 뒤 이미지 갱신을 누르세요. NVD에서 자세히 보기")
+        self.assertEqual(d["links"].count("https://nvd.nist.gov/vuln/detail/CVE-2025-4123"), 2)
+
+    def test_todo_fix_next_same_branch(self):
+        d = self.row_card(fix_next="11.6.3", fix_scope="branch")
+        self.assertEqual(self.todo(d), "NVD 기준으로 같은 갈래의 11.6.3 이상이 수정판입니다. secdash 프로젝트 compose 파일에서 grafana 서비스의 image 태그를 바꾼 뒤 이미지 갱신을 누르세요. NVD에서 자세히 보기")
+
+    def test_todo_fix_next_other_minor_and_major(self):
+        head = "같은 갈래에서는 수정 기준을 찾지 못했습니다. NVD 기준으로 %s 이상이 수정판입니다. %s 호환성을 확인한 뒤 secdash 프로젝트 compose 파일에서 grafana 서비스의 image 태그를 바꾸고 이미지 갱신을 누르세요."
+        d = self.row_card(fix_next="11.8.0", fix_scope="minor")
+        self.assertIn(head % ("11.8.0", "다른 갈래로 바꾸는 일이라"), self.todo(d))
+        d = self.row_card(fix_next="12.0.1", fix_scope="major")
+        self.assertIn(head % ("12.0.1", "큰 버전 변경이라"), self.todo(d))
+        self.assertNotIn("다른 갈래로 바꾸는 일", self.todo(d))
+
+    def test_todo_fix_next_with_unknown_scope_is_treated_as_the_non_branch_wording(self):
+        for scope in (None, "weird", 3):
+            d = self.row_card(fix_next="12.0.1", fix_scope=scope)
+            self.assertIn("같은 갈래에서는 수정 기준을 찾지 못했습니다. NVD 기준으로 12.0.1 이상이 수정판입니다. 다른 갈래로 바꾸는 일이라", self.todo(d), scope)
+
+    def test_todo_fix_next_without_service_uses_the_image_wording(self):
+        v = self.cverdict("vulnerable", version="11.6.0", service="")
+        v["containers"][0].update(fix_next="11.6.3", fix_scope="branch")
+        self.assertIn("같은 갈래의 11.6.3 이상이 수정판입니다. grafana/grafana-oss:11.6.0 이미지를 쓰는 설정에서 image 태그를 바꾼 뒤 이미지 갱신을 누르세요.", self.todo(self.card(v)))
+
+    def test_todo_open_ended_shows_notice_links_or_nvd(self):
+        d = self.row_card(fix_note="open_ended", extra_row=dict(vendor_links=["https://a.example/x"], advisories=[{"url": "https://b.example/y", "mitigation": True}]))
+        self.assertEqual(self.todo(d), "NVD에 수정 버전이 아직 없습니다. 공지의 완화 방법을 따르세요. 완화 방법(b.example), a.example")
+        self.assertEqual([a["text"] for a in self.links_of(d)], ["완화 방법(b.example)", "a.example", "완화 방법(b.example)", "a.example"])  # 펼친 곳과 할 일 줄 둘이다.
+        d = self.row_card(fix_note="open_ended")
+        self.assertEqual(self.todo(d), "NVD에 수정 버전이 아직 없습니다. 공지의 완화 방법을 따르세요. NVD에서 자세히 보기")
+
+    def test_todo_unknown_keeps_the_sentence_and_appends_links(self):
+        old = "secdash 프로젝트 compose 파일에서 grafana 서비스의 image 태그를 12.0.0보다 높은 버전이나 같은 갈래의 수정판으로 바꾼 뒤 이미지 갱신을 누르세요."
+        for note in ("unknown", None, "weird"):
+            d = self.row_card(fix_note=note, extra_row=dict(vendor_links=["https://a.example/x"]))
+            self.assertEqual(self.todo(d), old + " 공지: a.example", note)
+            d = self.row_card(fix_note=note)
+            self.assertEqual(self.todo(d), old + " NVD에서 자세히 보기", note)
+
+    def test_fix_next_alone_does_not_make_a_retag_button(self):
+        for scope in ("branch", "minor", "major"):
+            d = self.row_card(fix_next="11.6.3", fix_scope=scope, retag=True)
+            self.assertEqual([b["text"] for b in d["vulnButtons"]], ["이미 조치함"], scope)
+            self.assertNotIn("태그를", " ".join(b["text"] for b in d["vulnButtons"]))
+
+    def test_unchanged_branches_stay_as_they_were(self):
+        d = self.hub1(self.cverdict("vulnerable", version="11.6", pinned=False))  # 움직이는 태그: c가 없다.
+        self.assertIn("할 일: 수정 버전은 NVD에서 확인하세요.", self.flat(d["text"]))
+        v = self.cverdict("vulnerable", version="11.6", pinned=False)
+        v["containers"][0].update(fix_next="12.0.1", fix_scope="major", fix_note="open_ended")
+        d = self.card(v, vendor_links=["https://a.example/x"])
+        self.assertEqual(self.todo(d), "수정 버전은 NVD에서 확인하세요. NVD에서 자세히 보기")
+
+    def test_guidance_values_are_text_only(self):
+        evil = "<img src=x onerror=alert(1)>"
+        d = self.row_card(fix_next=evil, fix_scope="major", extra_row=dict(required_action=evil))
+        self.assertIn(evil, d["text"])
+        self.assertNotIn("img", d["tags"])
+
+    def test_guidance_text_follows_the_style_rules(self):
+        d = self.row_card(fix_next="11.8.0", fix_scope="minor", extra_row=dict(required_action="Apply mitigations in accordance with vendor instructions.",
+                          vendor_links=["https://a.example/x", "https://b.example/y"]))
+        for ch in ("·", "—"):
+            self.assertNotIn(ch, d["text"])
 
 
 class HomeUiConfigTest(unittest.TestCase):

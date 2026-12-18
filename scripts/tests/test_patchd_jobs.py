@@ -2380,6 +2380,22 @@ class ImageRetagTest(Base):
             self.assert_original()
             self.assertNotIn("pull", self.docker.verbs(), over)
 
+    def test_row_with_only_fix_next_is_refused(self):
+        """fix_next는 안내용이다. fix가 없고 retag가 거짓인 행으로는 태그 변경 요청이 거절된다."""
+        for scope, nxt in (("branch", "11.6.2"), ("minor", "11.7.0"), ("major", "12.0.0")):
+            self.write_kev(fix=None, retag=False, fix_next=nxt, fix_scope=scope, fix_note=None)
+            self.docker.cmds.clear()
+            (status, result), _ = self.run_retag(http=self.registry(have=("11.6.0", nxt)))
+            self.assertEqual(status, "failed", nxt)
+            self.assertIn("태그를 바꿀 수 있는 컨테이너가 아닙니다", result)
+            self.assert_original()
+            self.assertNotIn("pull", self.docker.verbs(), nxt)
+            self.assertEqual(self.docker.writes, [])
+        self.write_kev(fix=None, retag=True, fix_next="11.6.2", fix_scope="branch", fix_note=None)  # retag만 참이어도 fix가 없으면 거절한다.
+        (status, _r), _ = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assert_original()
+
     def test_remote_target_is_refused(self):
         (status, result), _ = self.run_retag(job=dict(self.JOB, target="web2"))
         self.assertEqual(status, "failed")

@@ -926,6 +926,50 @@ function appSection(m) {
   return sec;
 }
 
+// CISA 권고 문장(KEV requiredAction)을 앞부분 일치로 한국어로 바꾼다. 위에서부터 먼저 맞는 것을 쓰므로 긴 문장이 앞에 온다.
+const REQUIRED_ACTION_KO = [
+  ['Apply updates per vendor instructions or discontinue use of the product if updates are unavailable', '제조사 안내대로 업데이트합니다. 업데이트가 없으면 제품 사용 중단을 권고합니다.'],
+  ['Apply updates per vendor instructions', '제조사 안내대로 업데이트합니다.'],
+  ['Apply mitigations per vendor instructions, follow applicable BOD 22-01', '제조사 안내대로 완화 조치를 적용합니다. 클라우드 서비스는 BOD 22-01 지침을 따르고 완화 방법이 없으면 제품 사용 중단을 권고합니다.'],
+  ['Apply mitigations per vendor instructions or discontinue', '제조사 안내대로 완화 조치를 적용합니다. 완화 방법이 없으면 제품 사용 중단을 권고합니다.'],
+  ['Apply mitigations in accordance with vendor instructions', '제조사 안내대로 완화 조치를 적용합니다. 미국 연방기관용 BOD 26-04 지침도 함께 안내합니다. 완화 방법이 없으면 제품 사용 중단을 권고합니다.'],
+  ['The impacted product is end-of-life (EoL) and/or end-of-service (EoS). Users should discontinue utilization of the product', '지원이 끝난 제품입니다. 사용 중단을 권고합니다.'],
+  ['The impacted product is end-of-life', '지원이 끝난 제품입니다. 아직 쓰고 있으면 연결을 끊으라고 권고합니다.'],
+];
+function requiredActionKo(text) {
+  const hit = REQUIRED_ACTION_KO.find(([head]) => text.startsWith(head));
+  return hit ? hit[1] : null;
+}
+// 공지 링크 주소 검사다. patchd의 safe_url과 같은 규칙이고 new URL()은 쓰지 않는다.
+// 통과하면 소문자로 바꾸고 끝 점을 지운 호스트 이름을, 아니면 null을 돌려준다. NVD와 CISA 주소는 따로 보이므로 뺀다.
+const SAFE_URL_RE = /^https:\/\/([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\.?)(:[0-9]{1,5})?(\/[^\s"'<>\\`]*)?$/;
+function safeHost(url) {
+  if (typeof url !== 'string' || url.length > 300) return null;
+  const m = SAFE_URL_RE.exec(url);
+  if (!m) return null;
+  const host = m[1].toLowerCase().replace(/\.+$/, '');
+  if (!host || host === 'nvd.nist.gov' || host === 'cisa.gov' || host.endsWith('.cisa.gov')) return null;
+  return host;
+}
+// 제조사 공지 링크들이다. advisories 중 완화 표시가 있는 것, 나머지 advisories, vendor_links 순으로 검사를 통과한 것만 같은 주소를 한 번씩 최대 5개 둔다.
+function noticeLinks(k) {
+  const adv = list(k.advisories).map(dict);
+  const cands = [...adv.filter((a) => a.mitigation === true).map((a) => [a.url, true]),
+    ...adv.filter((a) => a.mitigation !== true).map((a) => [a.url, false]),
+    ...list(k.vendor_links).map((u) => [u, false])];
+  const seen = new Set();
+  const out = [];
+  for (const [url, mitigation] of cands) {
+    if (seen.size >= 5) break;
+    const host = safeHost(url);
+    if (host === null || seen.has(url)) continue;
+    seen.add(url);
+    if (out.length) out.push(', ');
+    out.push(el('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, mitigation ? `완화 방법(${host})` : host));
+  }
+  return out;
+}
+
 // 컨테이너 판정에서 "할 일" 줄의 내용을 만든다. 줄에 보일 것이 없으면 null이다.
 // withAck가 true이면 이미 조치함 버튼도 이 줄에 있으므로 펼친 곳에는 다시 넣지 않는다.
 function containerTodo(m, v) {
@@ -955,7 +999,20 @@ function containerTodo(m, v) {
       // 서비스 이름이 없으면(compose 밖에서 띄운 컨테이너) 이미지 이름으로 안내한다.
       const where = !textOr(c.service, '') ? `${plain(c.image)} 이미지를 쓰는 설정에서`
         : c.project ? `${plain(c.project)} 프로젝트 compose 파일에서 ${plain(c.service)} 서비스의` : `compose 파일에서 ${plain(c.service)} 서비스의`;
-      return { nodes: [`${where} image 태그를 ${max}${euRo(max)} 바꾼 뒤 이미지 갱신을 누르세요. `, nvd], withAck: false };
+      const links = noticeLinks(k);
+      const tail = links.length ? links : [nvd];
+      if (!fixed) {
+        // 수정판이 없을 때는 patchd가 계산한 다음 수정 기준(fix_next, fix_scope)이나 사유(fix_note)로 안내한다. 이 값은 태그 변경 버튼을 만들지 않는다.
+        const next = textOr(c.fix_next, '');
+        if (next) {
+          const scope = c.fix_scope;
+          if (scope === 'branch') return { nodes: [`NVD 기준으로 같은 갈래의 ${next} 이상이 수정판입니다. ${where} image 태그를 바꾼 뒤 이미지 갱신을 누르세요. `, nvd], withAck: false };
+          const change = scope === 'major' ? '큰 버전 변경이라' : '다른 갈래로 바꾸는 일이라';
+          return { nodes: [`같은 갈래에서는 수정 기준을 찾지 못했습니다. NVD 기준으로 ${next} 이상이 수정판입니다. ${change} 호환성을 확인한 뒤 ${where} image 태그를 바꾸고 이미지 갱신을 누르세요. `, nvd], withAck: false };
+        }
+        if (c.fix_note === 'open_ended') return { nodes: ['NVD에 수정 버전이 아직 없습니다. 공지의 완화 방법을 따르세요. ', ...tail], withAck: false };
+      }
+      return { nodes: [`${where} image 태그를 ${max}${euRo(max)} 바꾼 뒤 이미지 갱신을 누르세요. `, ...(fixed || !links.length ? [nvd] : ['공지: ', ...links])], withAck: false };
     }
     return { nodes: ['수정 버전은 NVD에서 확인하세요. ', nvd], withAck: false };
   }
@@ -990,6 +1047,16 @@ function vulnItem(m, v) {
   // 제목이 원문 이름이면 펼친 곳에 같은 이름을 되풀이하지 않는다.
   const more = el('div', { class: 'more' }, vulnTypes(k).length ? el('div', {}, plain(k.name)) : null, el('div', { class: 'muted' }, `${plain(k.vendor)}, 추가일 ${plain(k.added)}`));
   if (CVE_RE.test(String(k.cve))) more.append(el('div', {}, el('a', { href: NVD_URL + k.cve, target: '_blank', rel: 'noopener noreferrer' }, 'NVD에서 자세히 보기')));
+  if (v.state === 'open') {
+    // CISA 권고 문장과 제조사 공지 링크는 아직 열려 있는 항목에만 보인다. 옛 kev.json에는 이 값이 없을 수 있다.
+    const action = typeof k.required_action === 'string' ? k.required_action.trim() : '';
+    if (action) {
+      const ko = requiredActionKo(action);
+      more.append(el('div', ko ? { title: action } : {}, `CISA 권고: ${ko ?? action}`));
+    }
+    const notice = noticeLinks(k);
+    if (notice.length) more.append(el('div', {}, '공지: ', ...notice));
+  }
   if (v.verdict) more.append(el('div', { class: 'muted' }, `버전 판정: ${fmtTime(v.verdict.read_at)} 읽음`));
   if (v.state === 'open') {
     if (k.os_package === true && m.sec > 0) more.append(el('div', { class: 'orange' }, '보안 업데이트로 해결될 수 있습니다.'));
