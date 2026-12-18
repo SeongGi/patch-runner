@@ -4,14 +4,18 @@
 """
 import contextlib
 import fcntl
+import hashlib
 import io
 import json
 import os
+import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -120,7 +124,8 @@ class Base(unittest.TestCase):
                     http_status=lambda url, timeout=10: 200, docker_ready=lambda: True,
                     realpath=lambda p: p, new_id=self.new_id,
                     ssh=lambda *a, **k: self.fail("예상하지 못한 ssh 호출 %r" % (a,)),
-                    local=lambda *a, **k: self.fail("예상하지 못한 로컬 명령 %r" % (a,)))
+                    local=lambda *a, **k: self.fail("예상하지 못한 로컬 명령 %r" % (a,)),
+                    local_bytes=lambda *a, **k: self.fail("예상하지 못한 로컬 바이트 명령 %r" % (a,)))
         base.update(kw)
         return patchd.Env(**base)
 
@@ -1268,6 +1273,18 @@ class FakeDocker:
         self.inspects = 0
         self.created = "2026-11-01T00:00:00.123456789Z"  # 1793491200
         self.mtime = 1793491100  # 컨테이너를 만들기 전에 고친 compose 파일
+        # 태그 변경(image_retag)용: 가상 파일 내용과 실패 지점이다.
+        self.files = {}
+        self.new_ref = None  # 새 image 이름이다. 이 이름의 image inspect는 pull 뒤 pull_gives를 돌려준다.
+        self.pulled = False
+        self.pull_fail = False
+        self.read_fail = False
+        self.config_fail = False
+        self.config_mismatch = False
+        self.write_plan = {}  # 단계(edit, restore)별 "timeout_partial", "timeout", "fail", "garbage" 또는 호출 차례별 목록
+        self.writes = []
+        self.on_pull = None
+        self.on_up = None
 
     def stat_out(self, targets):
         # .env는 없는 것으로 친다.
@@ -1281,6 +1298,46 @@ class FakeDocker:
         if a[0] == "run":
             return self.compose(a[a.index(patchd.CLI_IMAGE) + 2:])
         return self.plain(a)
+
+    def bytes_run(self, argv, timeout=120, stdin=None):
+        """Env.local_bytes를 흉내 낸다. cat은 가상 파일을 읽고 sh는 sha가 맞을 때만 쓴다(틀리면 3)."""
+        self.cmds.append(list(argv))
+        if argv[argv.index("--entrypoint") + 1] == "cat":
+            return (1, b"", "읽지 못함") if self.read_fail else (0, self.files[argv[-1]], "")
+        path, sha = argv[-2], argv[-1]
+        stage = argv[argv.index("--name") + 1].rsplit("-", 1)[1]
+        plan = self.write_plan.get(stage)
+        if isinstance(plan, list):  # 호출 차례마다 다른 결과를 낸다.
+            plan = plan.pop(0) if plan else None
+        if hashlib.sha256(self.files[path]).hexdigest() != sha:
+            return 3, b"", ""
+        if plan == "timeout_partial":
+            self.files[path] = stdin[:10]
+            return 124, b"", "시간 제한"
+        if plan == "timeout":
+            return 124, b"", "시간 제한"
+        if plan == "fail":
+            return 1, b"", "쓰기 실패"
+        self.files[path] = stdin + (b"#" if plan == "garbage" else b"")
+        self.writes.append((stage, stdin))
+        return 0, b"", ""
+
+    def config_json(self):
+        if self.config_fail:
+            return 1, ""
+        text = "\n".join(v.decode("utf-8") for v in self.files.values())
+        services, cur = {}, None
+        for ln in text.split("\n"):
+            m = re.match(r"^  ([a-z]+):$", ln)
+            if m:
+                cur = m.group(1)
+                services[cur] = {}
+            m = re.match(r"""^    image: *["']?([^"'#\s]+)""", ln)
+            if m and cur:
+                services[cur]["image"] = m.group(1)
+        if self.config_mismatch and "11.6.1" in text:
+            services["other"]["image"] = "redis:8"
+        return 0, json.dumps({"name": "iot", "services": services})
 
     @staticmethod
     def remote_args(cmd):
@@ -1303,21 +1360,25 @@ class FakeDocker:
         while inner[i] == "-f":
             i += 2
         verb, rest = inner[i], inner[i + 1:]
-        timed = verb == self.timeout_on and "--pull" not in rest
+        timed = verb == self.timeout_on and "--force-recreate" not in rest
         if verb == "config":
+            if "--format" in rest:
+                return self.config_json()
             return 0, "%s %s\n" % (rest[-1], self.config_hash)
         if verb == "pull":
             if timed:
                 return 124, "시간 제한"
             self.tag_id = self.pull_gives
-        elif verb == "up" and "--pull" in rest:
+        elif verb == "up" and "--force-recreate" in rest:
             self.upped = False
             self.container_image = self.tag_id if self.rollback_works else self.container_image
             self.state = "running" if self.rollback_works else "exited"
         elif verb == "up":
             self.upped = True
             self.up_time = self.clock.now() if self.clock else 0
-            self.container_image = self.tag_id
+            self.container_image = self.pull_gives if self.new_ref else self.tag_id
+            if self.on_up:
+                self.on_up()
             self.state = "exited" if self.bad_after_up else "running"
             if timed:
                 return 124, "시간 제한"
@@ -1334,7 +1395,15 @@ class FakeDocker:
         elif a[0] == "rm":
             self.rm_calls.append(list(a))
             return (0 if self.rm_ok else 1), ""
+        elif a[0] == "pull":
+            if self.on_pull:
+                self.on_pull()
+            if self.pull_fail:
+                return 1, "pull 실패"
+            self.pulled = True
         elif a[:2] == ["image", "inspect"]:
+            if self.new_ref and a[-1] == self.new_ref:
+                return 0, (self.pull_gives if self.pulled else "") + "\n"
             return 0, self.tag_id + "\n"
         elif a[0] == "ps":
             return 0, CTR + "\n"
@@ -1355,7 +1424,7 @@ class FakeDocker:
             if isinstance(c, str):
                 args = self.remote_args(c)
             elif c[1] == "run" and "--entrypoint" in c:
-                args = ["stat"]
+                args = [{"stat": "stat", "cat": "cat", "sh": "write"}[c[c.index("--entrypoint") + 1]]]
             elif c[1] == "run":
                 args = c[c.index(patchd.CLI_IMAGE) + 2:]
             else:
@@ -1409,7 +1478,8 @@ class ImageUpdateTest(Base):
         run = next(c for c in self.docker.cmds if c[1] == "run")
         self.assertEqual(run[0], patchd.DOCKER_BIN)
         self.assertIn("HOME=/srv/x", run)
-        self.assertIn("/srv/x/p:/srv/x/p:ro", run)
+        self.assertEqual(run[run.index("--mount") + 1], "type=bind,src=/srv/x/p,dst=/srv/x/p,readonly")
+        self.assertFalse(any(a.endswith(":ro") for a in run))  # -v 경로:경로:ro는 OrbStack에서 빈 폴더가 된다.
         self.assertIn(patchd.CLI_IMAGE, run)
         self.assertEqual(run[run.index("-w") + 1], "/srv/x/p")
         self.assertEqual(run[run.index("--name") + 1], "secdash-compose-%s-config" % JOB)
@@ -1465,6 +1535,15 @@ class ImageUpdateTest(Base):
         self.assertEqual(status, "done", result)
         self.assertTrue(any("파일 수정 시각" in n for n in notes), notes)
         self.assertIn("pull", self.docker.verbs())
+        stat = next(c for c in self.docker.cmds if c[1] == "run" and "--entrypoint" in c)
+        self.assertEqual(stat[stat.index("--mount") + 1], "type=bind,src=/srv/x/p,dst=/srv/x/p,readonly")
+
+    def test_bind_mount_arguments(self):
+        self.assertEqual(patchd.bind_mount("/a/b"), ["--mount", "type=bind,src=/a/b,dst=/a/b,readonly"])
+        self.assertEqual(patchd.bind_mount("/a/b", readonly=False), ["--mount", "type=bind,src=/a/b,dst=/a/b"])
+        for bad in ("/a,b", "/a=b", "a/b"):
+            with self.assertRaises(ValueError):
+                patchd.bind_mount(bad)
 
     def test_hash_differs_and_created_unreadable_refused(self):
         self.docker.config_hash = "d" * 64
@@ -1697,6 +1776,698 @@ class ImageUpdateTest(Base):
         states = dict(self.step_states())
         self.assertEqual((states["pull"], states["up"], states["verify"], states["rollback"]),
                          ("done", "skipped", "skipped", "skipped"))
+
+
+RETAG_CVE = "CVE-2025-4123"
+RETAG_IMG = "grafana/grafana-oss:11.6.0"
+RETAG_NEW = "grafana/grafana-oss:11.6.1-security-01"
+RETAG_FILE = "/srv/x/p/compose.yml"
+RETAG_TEXT = ("services:\n  mq:\n    image: grafana/grafana-oss:11.6.0  # 고정\n    ports: []\n"
+              "  other:\n    image: redis:7\n")
+RETAG_ORIG = RETAG_TEXT.encode("utf-8")
+RETAG_SHA = hashlib.sha256(RETAG_ORIG).hexdigest()
+
+
+class ImageRetagTest(Base):
+    """image_retag: compose 파일의 태그를 한 줄 고치고 다시 띄운다. 실패 지점마다 파일이 원본인지 본다."""
+    JOB = {"id": JOB, "action": "image_retag", "target": "mgmt", "project": "iot", "service": "mq", "cve": RETAG_CVE}
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(patchd, "LOCAL_HOME", "/srv/x")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.bak_td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.bak_td.cleanup)
+        self.bak = Path(self.bak_td.name) / "retag-backup"
+        patcher = mock.patch.object(patchd, "RETAG_BACKUP_DIR", self.bak)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.docker = FakeDocker(self.clock)
+        self.docker.ref = RETAG_IMG
+        self.docker.new_ref = RETAG_NEW
+        self.docker.files = {RETAG_FILE: RETAG_ORIG}
+        self.write_kev()
+        job = patchd.make_job("aaaaaaaaaaaa", self.JOB, "queued", T0, "", lambda: JOB)
+        patchd.save_jobs(self.sd, [job], T0)
+
+    def write_kev(self, **over):
+        c = {"name": "/iot-broker-1", "project": "iot", "service": "mq", "image": RETAG_IMG, "version": "11.6.0",
+             "state": "vulnerable", "pinned": True, "fix": "11.6.1-security-01", "retag": True, "reason": "x",
+             "affected_max": "12.0.0", "patched_by": None, "security_tag": False}
+        c.update(over)
+        self.write("kev.json", {"items": [{"cve": RETAG_CVE, "nodes": ["mgmt"], "verdicts": {"mgmt": {"containers": [c]}}}]})
+
+    @staticmethod
+    def registry(have=("11.6.0", "11.6.1-security-01"), limited=()):
+        def http(method, url, headers):
+            tag = url.rsplit("/", 1)[1]
+            if tag in limited:
+                return 429, {}, b""
+            return (200, {"docker-content-digest": D2}, b"") if tag in have else (404, {}, b"")
+        return http
+
+    def env_for(self, **kw):
+        base = dict(local=self.docker, local_bytes=self.docker.bytes_run, http=self.registry(),
+                    images_runner=lambda n, a: images_out("/srv/x/p", RETAG_FILE, image=RETAG_IMG))
+        base.update(kw)
+        return self.env(**base)
+
+    def run_retag(self, job=None, **kw):
+        notes = []
+        r = patchd.act_image_retag(self.env_for(**kw), self.sd, ASSETS, job or self.JOB, notes.append)
+        return r, notes
+
+    def file(self):
+        return self.docker.files[RETAG_FILE]
+
+    def assert_original(self):
+        self.assertEqual(self.file(), RETAG_ORIG)
+
+    def test_success_changes_one_line_and_backs_up(self):
+        (status, result), notes = self.run_retag()
+        self.assertEqual(status, "done", result)
+        new = self.file().decode("utf-8").split("\n")
+        old = RETAG_TEXT.split("\n")
+        self.assertEqual([i for i, (a, b) in enumerate(zip(old, new)) if a != b], [2])
+        self.assertEqual(new[2], "    image: grafana/grafana-oss:11.6.1-security-01  # 고정")
+        self.assertEqual(len(new), len(old))
+        self.assertEqual(self.docker.verbs()[:11], ["config", "cat", "config", "pull", "image", "tag", "images", "write", "cat", "config", "up"])
+        self.assertEqual(self.docker.verbs()[11:], ["ps", "inspect"] * 10)
+        self.assertIn("11.6.0에서 11.6.1-security-01로", result)
+        self.assertIn("iot의 compose.yml", result)
+        self.assertLessEqual(len(result), 200)
+        # 백업: 원본 내용 그대로 0600, 폴더 0700, 이름은 <job id>-<파일 이름>.
+        bak = self.bak / ("%s-compose.yml" % JOB)
+        self.assertEqual(bak.read_bytes(), RETAG_ORIG)
+        self.assertEqual(stat.S_IMODE(bak.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.bak.stat().st_mode), 0o700)
+        job = self.jobs()[0]
+        self.assertTrue(job["edited"])
+        self.assertEqual(job["backup"], str(bak))
+        # 명령 모양: 읽기는 readonly 마운트와 cat, 쓰기는 rw 마운트와 sh와 stdin, up은 --pull never.
+        cmds = self.docker.cmds
+        read = next(c for c in cmds if c[1] == "run" and "cat" in c)
+        self.assertEqual(read[read.index("--mount") + 1], "type=bind,src=/srv/x/p,dst=/srv/x/p,readonly")
+        self.assertEqual(read[-2:], [patchd.CLI_IMAGE, RETAG_FILE])
+        self.assertEqual(read[read.index("--name") + 1], "secdash-compose-%s-read" % JOB)
+        write = next(c for c in cmds if c[1] == "run" and "-i" in c)
+        self.assertEqual(write[write.index("--mount") + 1], "type=bind,src=/srv/x/p,dst=/srv/x/p")
+        self.assertEqual(write[write.index("--entrypoint") + 1], "sh")
+        self.assertEqual(write[-5:], ["-c", patchd.RETAG_WRITE_SCRIPT, "sh", RETAG_FILE, RETAG_SHA])
+        self.assertEqual(write[write.index("--name") + 1], "secdash-compose-%s-edit" % JOB)
+        self.assertEqual(self.docker.writes, [("edit", self.file())])
+        self.assertIn([patchd.DOCKER_BIN, "pull", RETAG_NEW], cmds)
+        up = next(c for c in cmds if c[1] == "run" and "up" in c and "--force-recreate" not in c)
+        self.assertEqual(up[up.index("up"):], ["up", "-d", "--no-deps", "--pull", "never", "mq"])
+        self.assertFalse(any(isinstance(n, str) and ("services" in n or "redis" in n) for n in notes))  # config 출력은 남기지 않는다.
+
+    def test_highest_security_number_is_used_and_all_nine_are_looked_up(self):
+        seen = []
+        have = {"11.6.0", "11.6.1-security-01", "11.6.1-security-03"}
+
+        def http(method, url, headers):
+            seen.append(url.rsplit("/", 1)[1])
+            return (200, {"docker-content-digest": D2}, b"") if url.rsplit("/", 1)[1] in have else (404, {}, b"")
+        self.docker.new_ref = "grafana/grafana-oss:11.6.1-security-03"
+        (status, result), _ = self.run_retag(http=http)
+        self.assertEqual(status, "done", result)
+        self.assertIn("11.6.1-security-03", self.file().decode())
+        self.assertEqual([t for t in seen if "security" in t], ["11.6.1-security-%02d" % n for n in range(1, 10)])
+
+    def test_platform_suffix_keeps_order(self):
+        text = RETAG_TEXT.replace("11.6.0", "11.6.0-ubuntu")
+        self.docker.files = {RETAG_FILE: text.encode()}
+        self.docker.ref = "grafana/grafana-oss:11.6.0-ubuntu"
+        self.docker.new_ref = "grafana/grafana-oss:11.6.1-security-01-ubuntu"
+        self.write_kev(image="grafana/grafana-oss:11.6.0-ubuntu", fix="11.6.1-security-01-ubuntu", version="11.6.0-ubuntu")
+        have = ("11.6.0-ubuntu", "11.6.1-security-01-ubuntu")
+        (status, result), _ = self.run_retag(http=self.registry(have),
+                                             images_runner=lambda n, a: images_out("/srv/x/p", RETAG_FILE, image="grafana/grafana-oss:11.6.0-ubuntu"))
+        self.assertEqual(status, "done", result)
+        self.assertIn("image: grafana/grafana-oss:11.6.1-security-01-ubuntu", self.file().decode())
+
+    def test_success_text_particle_follows_last_digit(self):
+        for fix, want in (("11.6.3", "11.6.3으로 바꾸고"), ("11.6.1", "11.6.1로 바꾸고")):
+            self.docker.files = {RETAG_FILE: RETAG_TEXT.encode()}
+            self.docker.new_ref = "grafana/grafana-oss:" + fix
+            self.write_kev(fix=fix)
+            (status, result), _ = self.run_retag(http=self.registry(("11.6.0", fix)))
+            self.assertEqual(status, "done", result)
+            self.assertIn(want, result)
+
+    def test_quoted_image_line_keeps_quotes(self):
+        self.docker.files = {RETAG_FILE: RETAG_TEXT.replace("grafana/grafana-oss:11.6.0", '"grafana/grafana-oss:11.6.0"').encode()}
+        (status, result), _ = self.run_retag()
+        self.assertEqual(status, "done", result)
+        self.assertIn('image: "grafana/grafana-oss:11.6.1-security-01"  # 고정', self.file().decode())
+
+    def test_backup_keeps_latest_twenty(self):
+        self.bak.mkdir(parents=True)
+        for i in range(25):
+            p = self.bak / ("old%02d-compose.yml" % i)
+            p.write_bytes(b"x")
+            old = time.time() - 1000 + i  # 백업 파일의 시각은 실제 시계다.
+            os.utime(p, (old, old))
+        self.run_retag()
+        names = sorted(p.name for p in self.bak.iterdir())
+        self.assertEqual(len(names), 20)
+        self.assertIn("%s-compose.yml" % JOB, names)
+        self.assertNotIn("old00-compose.yml", names)
+
+    # ---- edit 전 실패: 아무것도 바꾸지 않는다.
+    def test_no_registry_entry_fails_before_anything(self):
+        (status, result), _ = self.run_retag(http=self.registry(have=("11.6.0",)))
+        self.assertEqual(status, "failed")
+        self.assertIn("보안판이 없습니다", result)
+        self.assert_original()
+        self.assertNotIn("pull", self.docker.verbs())
+        self.assertEqual(self.docker.writes, [])
+
+    def test_rate_limited_registry_fails(self):
+        (status, result), _ = self.run_retag(http=self.registry(have=("11.6.0", "11.6.1-security-01"), limited=("11.6.1-security-05",)))
+        self.assertEqual(status, "failed")
+        self.assertIn("rate_limited", result)
+        self.assert_original()
+        self.assertNotIn("pull", self.docker.verbs())
+
+    def test_non_security_fix_needs_that_tag(self):
+        self.write_kev(fix="11.6.1")
+        self.docker.new_ref = "grafana/grafana-oss:11.6.1"
+        (status, _r), _ = self.run_retag()
+        self.assertEqual(status, "failed")  # 11.6.1 태그가 레지스트리에 없다.
+        (status, result), _ = self.run_retag(http=self.registry(have=("11.6.0", "11.6.1")))
+        self.assertEqual(status, "done", result)
+        self.assertIn("image: grafana/grafana-oss:11.6.1  #", self.file().decode())
+
+    def test_pull_failure_leaves_file_original(self):
+        self.docker.pull_fail = True
+        (status, result), _ = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assertIn("새 이미지를 받지 못했습니다", result)
+        self.assert_original()
+        self.assertEqual(self.docker.writes, [])
+        self.assertFalse(self.bak.exists())
+
+    def test_file_changed_before_edit_is_not_overwritten(self):
+        human = RETAG_ORIG + "# 사람이 고침\n".encode()
+        self.docker.on_pull = lambda: self.docker.files.__setitem__(RETAG_FILE, human)
+        (status, result), _ = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assertIn("그 사이 바뀌어", result)
+        self.assertEqual(self.file(), human)
+        self.assertEqual(self.docker.writes, [])
+        self.assertNotIn("up", self.docker.verbs())
+
+    def test_zero_and_two_image_lines_are_refused(self):
+        for text in (RETAG_TEXT.replace("grafana/grafana-oss:11.6.0", "grafana/grafana-oss:${TAG}"),
+                     RETAG_TEXT + "  again:\n    image: grafana/grafana-oss:11.6.0\n"):
+            self.docker.files = {RETAG_FILE: text.encode()}
+            self.docker.cmds.clear()
+            (status, result), _ = self.run_retag()
+            self.assertEqual(status, "failed")
+            self.assertIn("image 줄을 하나로 정하지 못했습니다", result)
+            self.assertEqual(self.file(), text.encode())
+            self.assertEqual(self.docker.writes, [])
+            self.assertNotIn("pull", self.docker.verbs())
+
+    def test_cr_and_non_utf8_files_are_refused(self):
+        for raw in (RETAG_ORIG.replace(b"\n", b"\r\n"), RETAG_ORIG + b"\xff\xfe"):
+            self.docker.files = {RETAG_FILE: raw}
+            (status, result), _ = self.run_retag()
+            self.assertEqual(status, "failed")
+            self.assertIn("바꿀 수 없는 compose 파일 형식", result)
+            self.assertEqual(self.file(), raw)
+
+    def test_config_before_unreadable_or_other_image(self):
+        self.docker.config_fail = True
+        (status, _r), _ = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assert_original()
+        self.assertNotIn("pull", self.docker.verbs())
+
+    def test_backup_write_failure_leaves_file_original(self):
+        self.bak_td.cleanup()  # 백업 폴더의 부모가 없으면 mkdir(parents)가 만들지만 파일이 막히면 실패한다.
+        self.bak.parent.mkdir(parents=True)
+        self.bak.write_text("폴더가 아닌 파일")
+        (status, result), _ = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assertIn("백업을 쓰지 못해", result)
+        self.assert_original()
+        self.assertEqual(self.docker.writes, [])
+
+    # ---- edit 뒤 실패: 파일을 복원한다.
+    def test_config_check_mismatch_restores_file_without_up(self):
+        self.docker.config_mismatch = True
+        (status, result), _ = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assertIn("복원했습니다", result)
+        self.assert_original()
+        self.assertEqual([w[0] for w in self.docker.writes], ["edit", "restore"])
+        self.assertNotIn("up", self.docker.verbs())
+
+    def test_write_timeout_with_partial_content_is_restored(self):
+        self.docker.write_plan = {"edit": "timeout_partial"}
+        (status, result), _ = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assertIn("시간 초과", result)
+        self.assert_original()
+        self.assertEqual(self.docker.rm_calls[0][:2], ["rm", "-f"])
+        self.assertNotIn("up", self.docker.verbs())
+
+    def test_write_timeout_with_untouched_file_is_left_alone(self):
+        self.docker.write_plan = {"edit": "timeout"}
+        (status, result), _ = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assertIn("원본 그대로", result)
+        self.assert_original()
+        self.assertEqual(self.docker.writes, [])
+
+    def test_write_failure_rc_is_checked_against_file(self):
+        self.docker.write_plan = {"edit": "fail"}
+        (status, result), _ = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assertIn("원본 그대로", result)
+        self.assert_original()
+
+    def test_written_content_mismatch_is_restored(self):
+        self.docker.write_plan = {"edit": "garbage"}
+        (status, result), _ = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assertIn("복원했습니다", result)
+        self.assert_original()
+        self.assertNotIn("up", self.docker.verbs())
+
+    def test_write_timeout_unconfirmed_stops_without_touching(self):
+        self.docker.write_plan = {"edit": "timeout_partial"}
+        self.docker.rm_ok = False
+        (status, result), _ = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assertIn("직접 확인이 필요합니다", result)
+        self.assertIn("%s-compose.yml" % JOB, result)
+        self.assertEqual(self.docker.writes, [])
+
+    def test_up_failure_restores_file_then_rolls_back_container(self):
+        self.docker.timeout_on = "up"
+        (status, result), _ = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assertIn("롤백함", result)
+        self.assert_original()
+        verbs = self.docker.verbs()
+        restore_at = max(i for i, v in enumerate(verbs) if v == "write")
+        rollback = next(c for c in self.docker.cmds if c[1] == "run" and "--force-recreate" in c)
+        self.assertGreater(self.docker.cmds.index(rollback), restore_at)
+        self.assertEqual(self.docker.container_image, ID1)
+        self.assertEqual([w[0] for w in self.docker.writes], ["edit", "restore"])
+
+    def test_up_timeout_unconfirmed_touches_nothing(self):
+        self.docker.timeout_on = "up"
+        self.docker.rm_ok = False
+        (status, result), _ = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assertIn("직접 확인이 필요합니다", result)
+        self.assertIn("%s-compose.yml" % JOB, result)
+        self.assertEqual(self.file().decode().count("11.6.1-security-01"), 1)  # 새 내용 그대로
+        self.assertEqual([w[0] for w in self.docker.writes], ["edit"])
+        self.assertFalse(any(c[1] == "run" and "--force-recreate" in c for c in self.docker.cmds if len(c) > 1))
+
+    def test_verify_failure_restores_and_rolls_back(self):
+        self.docker.bad_after_up = True
+        (status, result), _ = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assertIn("롤백함", result)
+        self.assert_original()
+        self.assertEqual(self.docker.container_image, ID1)
+
+    def test_restore_is_skipped_when_a_person_edited_after_our_write(self):
+        human = RETAG_ORIG + "# 사람이 고침\n".encode()
+        self.docker.bad_after_up = True
+        self.docker.on_up = lambda: self.docker.files.__setitem__(RETAG_FILE, human)
+        (status, result), _ = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assertIn("컨테이너는 롤백하지 않음", result)
+        self.assertIn("%s-compose.yml" % JOB, result)
+        self.assertEqual(self.file(), human)
+        self.assertFalse(any(c[1] == "run" and "--force-recreate" in c for c in self.docker.cmds if len(c) > 1))
+
+    def forced_cmds(self):
+        return [c for c in self.docker.cmds if len(c) > 1 and c[1] == "run" and "--force-recreate" in c]
+
+    def test_exception_after_up_restores_file_and_rolls_back_container(self):
+        real, calls = patchd.wait_container, []
+
+        def flaky(*a, **k):  # 첫 호출(verify)만 예외를 낸다. 롤백 뒤 확인은 실제 함수가 한다.
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("boom 비밀")
+            return real(*a, **k)
+        with mock.patch.object(patchd, "wait_container", side_effect=flaky):
+            (status, result), notes = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assert_original()
+        self.assertEqual([w[0] for w in self.docker.writes], ["edit", "restore"])
+        self.assertEqual(len(self.forced_cmds()), 1)
+        self.assertEqual(self.docker.container_image, ID1)
+        self.assertEqual(result, "예외로 끝났습니다(RuntimeError). compose 파일을 원래대로 복원했습니다. "
+                                 "컨테이너를 이전 이미지로 롤백했습니다. 백업: %s-compose.yml" % JOB)
+        self.assertNotIn("boom", result)  # 예외 원문은 결과 문구에 넣지 않는다.
+        self.assertTrue(any("boom" in n for n in notes if isinstance(n, str)))
+
+    def test_exception_after_up_reports_rollback_failure_without_raising(self):
+        with mock.patch.object(patchd, "wait_container", side_effect=RuntimeError("boom")):
+            (status, result), _ = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assert_original()
+        self.assertIn("compose 파일을 원래대로 복원했습니다. 컨테이너 롤백은 실패했습니다", result)
+        self.assertIn("백업: %s-compose.yml" % JOB, result)
+
+    def test_exception_during_rollback_after_up_failure_is_not_reported_as_human_edit(self):
+        self.docker.timeout_on = "up"
+        with mock.patch.object(patchd, "wait_container", side_effect=RuntimeError("boom")):
+            (status, result), notes = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assert_original()
+        self.assertEqual([w[0] for w in self.docker.writes], ["edit", "restore"])
+        self.assertNotIn("다른 내용으로 바뀐", result)
+        self.assertIn("compose 파일을 원래대로 복원했습니다. 컨테이너 롤백 중 예외가 나서 컨테이너 상태는 직접 확인이 필요합니다", result)
+        self.assertEqual(sum(1 for n in notes if isinstance(n, str) and n.startswith("롤백합니다")), 1)
+
+    def test_exception_after_human_edit_keeps_the_person_content(self):
+        human = RETAG_ORIG + "# 사람이 고침\n".encode()
+        self.docker.on_up = lambda: self.docker.files.__setitem__(RETAG_FILE, human)
+        with mock.patch.object(patchd, "wait_container", side_effect=RuntimeError("boom")):
+            (status, result), _ = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assertEqual(self.file(), human)  # 지금 파일 sha로 원본을 덮어쓰지 않는다.
+        self.assertEqual([w[0] for w in self.docker.writes], ["edit"])
+        self.assertEqual(self.forced_cmds(), [])
+        self.assertIn("예외로 끝났습니다(RuntimeError). 복원 중 파일이 다른 내용으로 바뀐 것을 발견해 복원하지 않았습니다", result)
+        self.assertIn("백업: %s-compose.yml" % JOB, result)
+
+    def test_exception_while_writing_reconciles_and_marks_edited_first(self):
+        def partial_then_boom(argv, timeout=120, stdin=None):
+            if "-edit" in argv[argv.index("--name") + 1]:
+                self.docker.files[RETAG_FILE] = stdin[:10]
+                raise OSError("디스크 오류")
+            return real(argv, timeout, stdin)
+        real = self.docker.bytes_run
+        (status, result), _ = self.run_retag(local_bytes=partial_then_boom)
+        self.assertEqual(status, "failed")
+        self.assert_original()  # 쓰기 결과가 불확실한 구간은 다시 읽어 지금 sha로 복원한다.
+        self.assertTrue(self.jobs()[0]["edited"])  # 쓰기 전에 edited를 켠다.
+        self.assertTrue(result.startswith("예외로 끝났습니다(OSError). compose 파일을 원래대로 복원했습니다"), result)
+        self.assertNotIn("디스크", result)
+
+    def test_edited_is_marked_before_the_write_even_if_nothing_was_written(self):
+        def boom(argv, timeout=120, stdin=None):
+            if "-edit" in argv[argv.index("--name") + 1]:
+                raise OSError("x")
+            return real(argv, timeout, stdin)
+        real = self.docker.bytes_run
+        (status, result), _ = self.run_retag(local_bytes=boom)
+        self.assertEqual(status, "failed")
+        self.assertIn("파일은 원본 그대로입니다", result)
+        self.assert_original()
+        self.assertTrue(self.jobs()[0]["edited"])
+
+    def test_restore_timeout_rereads_and_restores_from_current_content(self):
+        self.docker.config_mismatch = True
+        for plan in (["timeout_partial", None], ["timeout", None]):
+            self.docker.files = {RETAG_FILE: RETAG_ORIG}
+            self.docker.write_plan = {"restore": list(plan)}
+            self.docker.writes.clear()
+            (status, result), _ = self.run_retag()
+            self.assertEqual(status, "failed", plan)
+            self.assert_original()
+            self.assertIn("복원했습니다", result)
+            self.assertNotIn("복원하지 못했습니다", result)
+
+    def test_restore_timeout_twice_points_to_backup(self):
+        self.docker.config_mismatch = True
+        self.docker.write_plan = {"restore": ["timeout", "timeout"]}
+        (status, result), _ = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assertIn("복원하지 못했습니다. 백업: %s-compose.yml" % JOB, result)
+        self.assertEqual(self.file().decode().count("11.6.1-security-01"), 1)
+
+    def test_restore_timeout_with_original_already_back_needs_no_second_write(self):
+        self.docker.config_mismatch = True
+        real, stages = self.docker.bytes_run, []
+
+        def run(argv, timeout=120, stdin=None):
+            stage = argv[argv.index("--name") + 1].rsplit("-", 1)[1]
+            if stage == "restore":
+                stages.append(stage)
+                self.docker.files[RETAG_FILE] = stdin  # 끊기기 전에 다 썼다.
+                return 124, b"", "시간 제한"
+            return real(argv, timeout, stdin)
+        (status, result), _ = self.run_retag(local_bytes=run)
+        self.assertEqual(status, "failed")
+        self.assert_original()
+        self.assertIn("복원했습니다", result)
+        self.assertEqual(stages, ["restore"])
+
+    def test_longest_failure_texts_keep_backup_name_within_log_width(self):
+        human = RETAG_ORIG + "# 사람이 고침\n".encode()
+        name = "%s-compose.yml" % JOB
+        domains = ["서비스%d-매우긴-이름.example.com" % i + "x" * 30 for i in range(5)]
+        cases = {
+            "domains": mock.patch.object(patchd, "failed_domains", return_value=domains),
+            "info": mock.patch.object(patchd, "wait_container", return_value=(False, "가" * 400, "")),
+            "exception": mock.patch.object(patchd, "wait_container", side_effect=type("E" * 80, (Exception,), {})("x" * 400)),
+        }
+        for label, patcher in cases.items():
+            self.docker.files = {RETAG_FILE: RETAG_ORIG}
+            self.docker.on_up = lambda: self.docker.files.__setitem__(RETAG_FILE, human)
+            with patcher:
+                (status, result), _ = self.run_retag()
+            self.assertEqual(status, "failed", label)
+            self.assertLessEqual(len(result), patchd.LOG_WIDTH, label)
+            self.assertIn(name, result, label)
+            self.assertEqual(patchd.clean_line(result), result, label)
+            self.assertEqual(self.file(), human, label)
+
+    def test_local_node_registered_as_ssh_node_is_refused(self):
+        ctx = {"alias": "u@a", "wdir": "/srv/x/p", "files": [RETAG_FILE], "image": RETAG_IMG, "old_id": ID1,
+               "plain": None, "compose": None}
+        with mock.patch.object(patchd, "_image_job_prepare", return_value=(None, ctx)):
+            (status, result), _ = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assertIn("관리 호스트", result)
+        self.assertEqual(self.docker.cmds, [])
+        self.assertEqual(self.docker.writes, [])
+
+    def test_several_verdict_rows_for_one_service_are_refused(self):
+        good = {"name": "/iot-broker-1", "project": "iot", "service": "mq", "image": RETAG_IMG, "version": "11.6.0",
+                "state": "vulnerable", "pinned": True, "fix": "11.6.1-security-01", "retag": True}
+        bad = dict(good, retag=False)
+        for rows in ([good, bad], [bad, good], [good, dict(good)]):
+            self.write("kev.json", {"items": [{"cve": RETAG_CVE, "nodes": ["mgmt"], "verdicts": {"mgmt": {"containers": rows}}}]})
+            (status, result), _ = self.run_retag()
+            self.assertEqual(status, "failed")
+            self.assertEqual(result, "판정 행이 여럿이라 바꾸지 않습니다")
+            self.assert_original()
+            self.assertNotIn("pull", self.docker.verbs())
+        # 같은 CVE 항목이 둘이어도 합쳐서 센다.
+        item = {"cve": RETAG_CVE, "nodes": ["mgmt"], "verdicts": {"mgmt": {"containers": [good]}}}
+        self.write("kev.json", {"items": [item, item]})
+        (status, result), _ = self.run_retag()
+        self.assertEqual(result, "판정 행이 여럿이라 바꾸지 않습니다")
+        # 다른 서비스의 행은 세지 않는다.
+        self.write("kev.json", {"items": [{"cve": RETAG_CVE, "nodes": ["mgmt"], "verdicts": {"mgmt": {"containers": [
+            good, dict(good, service="other", retag=False)]}}}]})
+        (status, result), _ = self.run_retag()
+        self.assertEqual(status, "done", result)
+
+    # ---- 변이 검사에서 살아남았던 갈래
+    def test_dot_in_image_is_matched_literally(self):
+        text = RETAG_TEXT + "  odd:\n    image: grafana/grafana-oss:11x6x0\n"
+        self.docker.files = {RETAG_FILE: text.encode()}
+        (status, result), _ = self.run_retag()
+        self.assertEqual(status, "done", result)
+        self.assertIn("    image: grafana/grafana-oss:11x6x0\n", self.file().decode())
+        self.assertIn("image: grafana/grafana-oss:11.6.1-security-01  # 고정", self.file().decode())
+
+    def test_mismatched_quotes_are_not_an_image_line(self):
+        text = RETAG_TEXT + "  odd:\n    image: \"grafana/grafana-oss:11.6.0'\n  odd2:\n    image: grafana/grafana-oss:11.6.0\"\n"
+        self.docker.files = {RETAG_FILE: text.encode()}
+        (status, result), _ = self.run_retag()
+        self.assertEqual(status, "done", result)
+        new = self.file().decode()
+        self.assertIn("    image: \"grafana/grafana-oss:11.6.0'\n", new)
+        self.assertIn("    image: grafana/grafana-oss:11.6.0\"\n", new)
+
+    def test_fix_on_another_minor_branch_is_refused_even_if_registry_has_it(self):
+        for fix in ("11.7.1-security-01", "12.6.1-security-01"):
+            self.write_kev(fix=fix)
+            self.docker.cmds.clear()
+            (status, result), _ = self.run_retag(http=self.registry(have=("11.6.0", fix)))
+            self.assertEqual(status, "failed", fix)
+            self.assertIn("같은 갈래", result)
+            self.assertNotIn("pull", self.docker.verbs())
+            self.assert_original()
+
+    def test_config_before_with_other_image_is_refused(self):
+        self.docker.config_json = lambda: (0, json.dumps({"services": {"mq": {"image": "grafana/grafana-oss:11.5.0"}}}))
+        (status, result), _ = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assertIn("설정을 확인하지 못해", result)
+        self.assertNotIn("pull", self.docker.verbs())
+        self.assert_original()
+
+    def test_write_mount_is_only_the_file_directory(self):
+        wdir_run = lambda n, a: images_out("/srv/x/w", RETAG_FILE, image=RETAG_IMG)
+        (status, result), _ = self.run_retag(images_runner=wdir_run)
+        self.assertEqual(status, "done", result)
+        write = next(c for c in self.docker.cmds if c[1] == "run" and "-i" in c)
+        self.assertEqual([write[i + 1] for i, a in enumerate(write) if a == "--mount"], ["type=bind,src=/srv/x/p,dst=/srv/x/p"])
+        read = next(c for c in self.docker.cmds if c[1] == "run" and "cat" in c)
+        self.assertEqual([read[i + 1] for i, a in enumerate(read) if a == "--mount"], ["type=bind,src=/srv/x/p,dst=/srv/x/p,readonly"])
+
+    def test_image_line_in_second_of_two_config_files(self):
+        first, second = "/srv/x/p/base.yml", "/srv/x/q/compose.yml"
+        base = "services:\n  other:\n    image: redis:7\n"
+        second_text = "services:\n  mq:\n    image: grafana/grafana-oss:11.6.0  # 고정\n"
+        self.docker.files = {first: base.encode(), second: second_text.encode()}
+        run = lambda n, a: images_out("/srv/x/p", first + "," + second, image=RETAG_IMG)
+        (status, result), _ = self.run_retag(images_runner=run)
+        self.assertEqual(status, "done", result)
+        self.assertEqual(self.docker.files[first], base.encode())
+        self.assertIn("image: grafana/grafana-oss:11.6.1-security-01  # 고정", self.docker.files[second].decode())
+        self.assertEqual((self.bak / ("%s-compose.yml" % JOB)).read_bytes(), second_text.encode())
+        self.assertIn("iot의 compose.yml", result)
+        write = next(c for c in self.docker.cmds if c[1] == "run" and "-i" in c)
+        self.assertEqual(write[write.index("--mount") + 1], "type=bind,src=/srv/x/q,dst=/srv/x/q")
+        self.assertEqual(write[-2], second)
+
+    def test_tilde_replaces_only_paths_under_home(self):
+        with mock.patch.object(patchd.Path, "home", return_value=Path("/srv/hh")):
+            self.assertEqual(patchd._tilde(Path("/srv/hh/.local/x/a.yml")), "~/.local/x/a.yml")
+            self.assertEqual(patchd._tilde("/srv/hh2/x"), "/srv/hh2/x")
+            self.assertEqual(patchd._tilde("/srv/hh"), "/srv/hh")
+            self.assertEqual(patchd._tilde("/opt/x"), "/opt/x")
+
+    def test_backup_path_in_job_is_shown_with_tilde(self):
+        with mock.patch.object(patchd.Path, "home", return_value=Path(self.bak_td.name)):
+            (status, result), notes = self.run_retag()
+        self.assertEqual(status, "done", result)
+        self.assertEqual(self.jobs()[0]["backup"], "~/retag-backup/%s-compose.yml" % JOB)
+        self.assertIn("원본을 백업했습니다: ~/retag-backup/%s-compose.yml" % JOB, notes)
+
+    def test_new_container_with_wrong_image_id_rolls_back(self):
+        self.docker.new_ref = RETAG_NEW
+        self.docker.pull_gives = ID2
+        orig_up = self.docker.compose
+
+        def compose(inner):
+            rc, out = orig_up(inner)
+            if "up" in inner and "--force-recreate" not in inner:
+                self.docker.container_image = "sha256:" + "9" * 64  # 받은 이미지가 아닌 것이 떠 있다.
+            return rc, out
+        self.docker.compose = compose
+        (status, result), _ = self.run_retag()
+        self.assertEqual(status, "failed")
+        self.assertIn("받은 이미지와 다릅니다", result)
+        self.assert_original()
+
+    # ---- 판정과 대상 검사
+    def test_verdict_conditions_are_checked_again(self):
+        for over in ({"retag": False}, {"state": "patched"}, {"pinned": False}, {"fix": None},
+                     {"image": "grafana/grafana-oss:11.5.0"}, {"fix": "11.7.0"}, {"fix": "11.6.0"}, {"fix": "11.6.1; rm"}):
+            self.write_kev(**over)
+            (status, _r), _ = self.run_retag()
+            self.assertEqual(status, "failed", over)
+            self.assert_original()
+            self.assertNotIn("pull", self.docker.verbs(), over)
+
+    def test_remote_target_is_refused(self):
+        (status, result), _ = self.run_retag(job=dict(self.JOB, target="web2"))
+        self.assertEqual(status, "failed")
+        self.assertIn("관리 호스트", result)
+        self.assertEqual(self.docker.cmds, [])
+
+    def test_bad_cve_is_refused(self):
+        (status, _r), _ = self.run_retag(job=dict(self.JOB, cve="nope"))
+        self.assertEqual(status, "failed")
+        self.assertEqual(self.docker.cmds, [])
+
+    def test_comma_in_compose_dir_is_refused(self):
+        (status, _r), _ = self.run_retag(images_runner=lambda n, a: images_out("/srv/x/p,q", "/srv/x/p,q/compose.yml", image=RETAG_IMG))
+        self.assertEqual(status, "failed")
+        self.assertEqual(self.docker.writes, [])
+
+    # ---- 등록
+    def test_registration(self):
+        self.assertIn("image_retag", patchd.ACTIONS)
+        self.assertEqual(patchd.LABELS["image_retag"], "컨테이너 태그 변경")
+        self.assertEqual([k for k, _ in patchd.STEPS["image_retag"]],
+                         ["prepare", "pull", "backup", "edit", "up", "verify", "rollback", "rescan"])
+        self.assertIs(patchd.EXECUTORS["image_retag"], patchd.act_image_retag)
+        job = {"action": "image_retag", "project": "iot", "service": "mq"}
+        self.assertEqual(patchd.job_label(job), "컨테이너 태그 변경 iot/mq")
+        self.assertEqual(patchd.estimate_seconds(self.sd, job), 1800)
+        made = patchd.make_job("aaaaaaaaaaaa", {"action": "image_retag"}, "queued", T0, "", self.new_id)
+        self.assertEqual((made["backup"], made["edited"]), ("", False))
+
+    def test_refresh_after_rescans_images_and_verdicts(self):
+        with mock.patch.object(patchd, "rescan_images_node") as rescan, mock.patch.object(patchd, "refresh_verdicts") as refresh:
+            patchd.refresh_after(self.env(), self.sd, ASSETS, dict(self.JOB), lambda *a: None)
+        self.assertEqual(rescan.call_count, 1)
+        self.assertEqual(refresh.call_count, 1)
+
+    def test_queue_waits_when_docker_not_ready(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            patchd._jobs_locked(self.sd, ASSETS, self.env(docker_ready=lambda: False))
+        self.assertEqual(self.jobs()[0]["status"], "queued")
+
+    def test_interrupted_text_names_backup_only_when_edited(self):
+        for edited in (True, False):
+            job = patchd.make_job("aaaaaaaaaaaa", self.JOB, "queued", T0, "", lambda: JOB)
+            job.update(status="running", edited=edited, backup="~/.local/share/secdash-patchd/retag-backup/x-compose.yml")
+            patchd.save_jobs(self.sd, [job], T0)
+            with contextlib.redirect_stdout(io.StringIO()):
+                patchd._jobs_locked(self.sd, ASSETS, self.env())
+            res = self.jobs()[0]["result"]
+            self.assertEqual("compose 파일이 바뀌었을 수 있음, 백업: ~/.local/share/secdash-patchd/retag-backup/x-compose.yml" in res, edited)
+
+    def test_validate_request(self):
+        data = {"id": "aaaaaaaaaaaa", "action": "image_retag", "target": "mgmt", "project": "iot", "service": "mq",
+                "cve": RETAG_CVE, "created": T0}
+        kev = {RETAG_CVE: {"mgmt"}}
+        v = lambda d, k=kev, ids={"mgmt", "web2"}: patchd.validate_request(d, "aaaaaaaaaaaa", T0, set(), ids, k)
+        fields, reason = v(data)
+        self.assertEqual(reason, "")
+        self.assertEqual((fields["project"], fields["service"], fields["cve"]), ("iot", "mq", RETAG_CVE))
+        self.assertEqual(v(dict(data, target="web2"), {RETAG_CVE: {"web2"}})[1], "target")  # 로컬 노드가 아니다.
+        self.assertEqual(v(data, {})[1], "target")  # kev.json에 없는 CVE
+        self.assertEqual(v(dict(data, cve="x"))[1], "format")
+        self.assertEqual(v(dict(data, cve=None))[1], "format")
+        self.assertEqual(v(dict(data, project="a b"))[1], "format")
+        self.assertEqual(v(dict(data, service=""))[1], "format")
+        self.assertEqual(v(data, ids=set())[1], "target")
+
+    def test_ingest_queues_retag_request(self):
+        self.put("bbbbbbbbbbbb", action="image_retag", target="mgmt", project="iot", service="mq", cve=RETAG_CVE)
+        patchd.save_jobs(self.sd, [], T0)
+        self.write("images.json", {"generated_at": T0, "nodes": {"mgmt": {"scan_ok": True, "containers": []}}})
+        self.ingest()
+        job = self.jobs()[0]
+        self.assertEqual((job["action"], job["status"], job["project"], job["service"], job["cve"]),
+                         ("image_retag", "queued", "iot", "mq", RETAG_CVE))
+
+
+class RunLocalBytesTest(unittest.TestCase):
+    def test_bytes_roundtrip_and_timeout(self):
+        rc, out, err = patchd.run_local_bytes([sys.executable, "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"],
+                                              20, b"\xff\x00abc")
+        self.assertEqual((rc, out, err), (0, b"\xff\x00abc", ""))
+        rc, out, err = patchd.run_local_bytes([sys.executable, "-c", "import sys; sys.stderr.write('에러'); sys.exit(3)"], 20, None)
+        self.assertEqual((rc, out, err), (3, b"", "에러"))
+        self.assertEqual(patchd.run_local_bytes([sys.executable, "-c", "import time; time.sleep(5)"], 1, None)[0], 124)
+        self.assertEqual(patchd.run_local_bytes(["/nonexistent/x"], 5, None)[0], 127)
+
+    def test_env_has_local_bytes(self):
+        self.assertIs(patchd.Env().local_bytes, patchd.run_local_bytes)
 
 
 class WaitContainerTest(Base):

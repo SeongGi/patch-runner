@@ -27,6 +27,7 @@ import argparse
 import contextlib
 import copy
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -1252,6 +1253,47 @@ def _eval_item(item: dict, cv: tuple, kind: str) -> str:
     return "in"
 
 
+def _product_matches(matches: list, cpe: str) -> list:
+    """NVD cpeMatch 가운데 이 제품(cpe)의 영향 항목만 남긴다."""
+    prefix = "cpe:2.3:a:%s:" % cpe.lower()
+    return [m for m in matches or [] if isinstance(m, dict) and m.get("vulnerable") is not False
+            and isinstance(m.get("criteria"), str) and m["criteria"].lower().startswith(prefix)]
+
+
+def fix_base_tag(tag: str, matches: list, cpe: str) -> str | None:
+    """vulnerable로 판정된 태그의 수정 기준 태그를 돌려준다. 없으면 None이다.
+
+    걸린 범위의 같은 갈래(major.minor) versionEndExcluding 값 e마다 e와 e-security-01을, 개별 버전(update -)으로 걸리면
+    그 버전의 -security-01을 후보로 둔다. 후보를 오름차순으로 judge_cpe에 다시 넣어 처음 patched가 되는 것이 답이다.
+    현재 태그의 v 접두와 플랫폼 suffix는 유지한다(-security-01-ubuntu 순서). 레지스트리는 보지 않는다.
+    """
+    tv = tag_version(tag)
+    if tv is None:
+        return None
+    nums, suffix = tv
+    kind = suffix_kind(suffix)
+    if kind == "uncertain" or len(nums) != 3:
+        return None
+    platform = next((s for s in PLATFORM_SUFFIXES if suffix.endswith(s)), "")
+    prefix = "v" if tag.startswith("v") else ""
+    bases: set = set()  # (기준 버전, 기준 버전 자체도 후보인가)
+    for it in (_parse_cpe_match(m) for m in _product_matches(matches, cpe)):
+        if _eval_item(it, nums, kind) != "in":
+            continue
+        if it["kind"] == "range":
+            e = it["bounds"].get("versionEndExcluding")
+            if e is not None and len(e) == 3 and e[:2] == nums[:2] and _cmp(nums, e) < 0:
+                bases.add((e, True))
+        elif it["kind"] == "indiv" and it["update"] == "-":
+            bases.add((nums, False))
+    for base, plain in sorted(bases, key=lambda b: (b[0], not b[1])):
+        for secure in ([False, True] if plain else [True]):
+            cand = prefix + ".".join(str(x) for x in base) + ("-security-01" if secure else "") + platform
+            if judge_cpe(cand, matches, cpe)[0] == "patched":
+                return cand
+    return None
+
+
 def judge_cpe(version_text: str, matches: list, cpe: str, truncated: bool = False) -> tuple:
     """컨테이너 이미지 태그를 NVD CPE 범위와 비교한다.
 
@@ -1261,9 +1303,7 @@ def judge_cpe(version_text: str, matches: list, cpe: str, truncated: bool = Fals
     info = {"patched_by": None, "security_tag": False, "fix_base": ""}
     if truncated:
         return "unknown", "NVD 범위 목록이 너무 길어 일부만 받음", None, info
-    prefix = "cpe:2.3:a:%s:" % cpe.lower()
-    mine = [m for m in matches or [] if isinstance(m, dict) and m.get("vulnerable") is not False
-            and isinstance(m.get("criteria"), str) and m["criteria"].lower().startswith(prefix)]
+    mine = _product_matches(matches, cpe)
     if not mine:
         if not matches:
             return "unknown", "NVD가 아직 영향 버전을 정하지 않음", None, info
@@ -1391,10 +1431,17 @@ def container_node_verdicts(it: dict, client: NvdClient, images: dict, software:
                 state, reason, amax, info = judge_cpe(version_text, entry["cpe"], probe["cpe"], bool(entry.get("truncated")))
             if state in ("patched", "vulnerable"):
                 reason += CONTAINER_BASIS
+            pinned = bool(tv and len(tv[0]) == 3 and not has_digest)
+            fix = None
+            if state == "vulnerable" and pinned and entry and isinstance(entry.get("cpe"), list):
+                fix = fix_base_tag(version_text, entry["cpe"], probe["cpe"])
+            fix_tv = tag_version(fix) if fix else None
+            retag = bool(fix_tv and tv and fix_tv[0][:2] == tv[0][:2] and n == SETTINGS["local_node"]
+                         and c.get("status") in IMAGE_OK and c.get("project") and c.get("service"))
             rows.append({"name": str(c.get("name", "")), "project": str(c.get("project", "")),
                          "service": str(c.get("service", "")), "image": c["image"], "version": version_text,
-                         "state": state, "pinned": bool(tv and len(tv[0]) == 3 and not has_digest),
-                         "fix": None, "reason": reason, "affected_max": amax, "patched_by": info["patched_by"],
+                         "state": state, "pinned": pinned,
+                         "fix": fix, "retag": retag, "reason": reason, "affected_max": amax, "patched_by": info["patched_by"],
                          "security_tag": info["security_tag"], "product": probe["software"],
                          "fix_base": info["fix_base"]})
         if not rows:
@@ -2003,6 +2050,7 @@ MANIFEST_ACCEPT = ", ".join([
 NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
 PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]{1,255}$")
 IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9./_:@-]{0,254}$")
+IMAGE_OK = ("update_available", "up_to_date", "unknown", "rate_limited")  # 화면 patch.py의 IMAGE_OK와 같다.
 IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 DIGEST_RE = IMAGE_ID_RE
 CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -2574,7 +2622,7 @@ def cmd_packages(state_dir: Path = STATE_DIR, runner=run_packages_cmd, platform:
 
 REQ_DIR = "web-requests"
 VULN_ACTIONS = ("vuln_ack", "vuln_unack")
-ACTIONS = ("rescan", "os_security", "os_all", "reboot", "image_update") + VULN_ACTIONS
+ACTIONS = ("rescan", "os_security", "os_all", "reboot", "image_update", "image_retag") + VULN_ACTIONS
 OS_ACTIONS = ("os_security", "os_all", "reboot")
 REQUEST_MAX_BYTES = 4096
 REQUEST_MAX_PER_RUN = 20
@@ -2597,6 +2645,10 @@ HEALTH_STABLE = 3
 NOHEALTH_OBSERVE = 45
 REJECTED_KEEP = 10
 LOCAL_HOME = os.environ.get("SECDASH_LOCAL_HOME") or str(Path.home())
+RETAG_BACKUP_DIR = Path.home() / ".local" / "share" / "secdash-patchd" / "retag-backup"  # state 밖이다. 시험이 바꾼다.
+RETAG_BACKUP_KEEP = 20
+RETAG_FIX_RE = re.compile(r"^v?[0-9]+(\.[0-9]+){2}(-security-[0-9]+)?(-(ubuntu|alpine|debian|slim))?$")
+RETAG_WRITE_SCRIPT = 'printf "%s  %s\\n" "$2" "$1" | sha256sum -c - >/dev/null || exit 3; cat > "$1"'
 
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,120}$")
 CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -2613,7 +2665,7 @@ REASONS = {
 }
 LABELS = {
     "rescan": "전체 다시 조회", "os_security": "보안 업데이트 적용", "os_all": "전체 업데이트 적용",
-    "reboot": "재부팅", "image_update": "컨테이너 이미지 갱신", "vuln_ack": "조치함 표시", "vuln_unack": "조치함 취소",
+    "reboot": "재부팅", "image_update": "컨테이너 이미지 갱신", "image_retag": "컨테이너 태그 변경", "vuln_ack": "조치함 표시", "vuln_unack": "조치함 취소",
 }
 STATUS_WORDS = {"done": "완료", "warning": "주의", "failed": "실패", "rejected": "거절", "interrupted": "중단"}
 
@@ -2632,6 +2684,9 @@ STEPS = {
     "image_update": [("prepare", "사전 확인"), ("backup", "롤백 태그"), ("pull", "새 이미지 받기"),
                      ("up", "다시 띄우기"), ("verify", "상태와 도메인 확인"), ("rollback", "되돌리기"),
                      ("rescan", "다시 조회")],
+    "image_retag": [("prepare", "사전 확인"), ("pull", "새 이미지 받기"), ("backup", "롤백 태그"),
+                    ("edit", "compose 태그 변경"), ("up", "다시 띄우기"), ("verify", "상태와 도메인 확인"),
+                    ("rollback", "되돌리기"), ("rescan", "다시 조회")],
     "rescan": [("scan", "서버 조회"), ("images", "컨테이너 조회"), ("packages", "설치 패키지 조회")],
 }
 PROGRESS_INTERVAL = 5
@@ -2766,6 +2821,17 @@ def _skip(note, key: str) -> None:
         fn(key)
 
 
+def bind_mount(path: str, readonly: bool = True) -> list:
+    """docker run에 붙일 같은 경로 bind 마운트 인자다.
+
+    `-v 경로:경로:ro`는 OrbStack(2.2.5, 2026-12-18 확인)에서 /Users 아래 폴더를 빈 채로 보여 주므로 --mount를 쓴다.
+    --mount 값은 쉼표로 나뉘므로 경로에 쉼표나 =가 있으면 ValueError를 올린다.
+    """
+    if not path.startswith("/") or "," in path or "=" in path:
+        raise ValueError("마운트할 수 없는 경로입니다")
+    return ["--mount", "type=bind,src=%s,dst=%s%s" % (path, path, ",readonly" if readonly else "")]
+
+
 def run_local(argv: list, timeout: int = 120, stdin: str | None = None) -> tuple:
     """관리 호스트에서 명령을 직접 돌려 (종료 코드, 출력)을 돌려준다. 실패하면 오류 출력도 함께 담는다."""
     try:
@@ -2778,6 +2844,17 @@ def run_local(argv: list, timeout: int = 120, stdin: str | None = None) -> tuple
     if proc.returncode != 0:
         out += proc.stderr or ""
     return proc.returncode, out
+
+
+def run_local_bytes(argv: list, timeout: int = 120, stdin: bytes | None = None) -> tuple:
+    """관리 호스트에서 명령을 직접 실행해 (종료 코드, 표준 출력 바이트, 오류 출력 글) 묶음을 얻는다. 시간이 넘으면 종료 코드는 124다."""
+    try:
+        proc = subprocess.run(argv, input=stdin, capture_output=True, text=False, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, b"", "시간 제한 %d초를 넘었습니다" % timeout
+    except OSError as exc:
+        return 127, b"", "%s: %s" % (type(exc).__name__, exc)
+    return proc.returncode, proc.stdout or b"", (proc.stderr or b"").decode("utf-8", "replace")
 
 
 def local_docker_ready() -> bool:
@@ -2805,6 +2882,7 @@ class Env:
         self.sleep = time.sleep
         self.ssh = ssh_run
         self.local = run_local
+        self.local_bytes = run_local_bytes
         self.http_status = http_status
         self.http = registry_http
         self.send = send_telegram
@@ -2896,6 +2974,7 @@ def make_job(rid: str, fields: dict, status: str, t: float, result: str, new_id)
         "project": fields.get("project", ""), "service": fields.get("service", ""), "email": fields.get("email", ""),
         "requested": fields.get("requested"), "status": status, "created": int(t), "started": None, "finished": None, "result": result, "log": [],
         "cve": fields.get("cve", ""), "steps": [], "step_detail": None, "progress": None, "heartbeat": None,
+        "backup": "", "edited": False,
     }
 
 
@@ -2960,6 +3039,17 @@ def validate_request(data: dict, stem: str, t: float, patch_ids: set, image_ids:
         if target not in (kev_index or {}).get(cve, ()):
             return None, "target"
         fields["cve"] = cve
+    elif action == "image_retag":
+        cve = data.get("cve")
+        if not (isinstance(cve, str) and CVE_RE.match(cve)):
+            return None, "format"
+        if target != SETTINGS["local_node"] or target not in image_ids or target not in (kev_index or {}).get(cve, ()):
+            return None, "target"
+        project, service = data.get("project"), data.get("service")
+        if not (isinstance(project, str) and isinstance(service, str)
+                and NAME_RE.match(project) and NAME_RE.match(service)):
+            return None, "format"
+        fields["project"], fields["service"], fields["cve"] = project, service, cve
     else:
         if target not in image_ids:
             return None, "target"
@@ -3491,46 +3581,48 @@ def wait_container(env: Env, plain, project: str, service: str, progress=None) -
         env.sleep(HEALTHY_STEP)
 
 
-def act_image_update(env: Env, state_dir: Path, assets: dict, job: dict, note) -> tuple:
+def _image_job_prepare(env: Env, state_dir: Path, assets: dict, job: dict, note) -> tuple:
+    """image_update와 image_retag가 같이 쓰는 앞부분이다. 조회와 검사와 설정 해시 확인까지만 한다.
+
+    (실패 결과, 문맥)을 돌려준다. 실패하면 실패 결과가 (상태, 문구)이고 문맥은 None이다.
+    성공하면 실패 결과가 None이고 문맥은 c(컨테이너)와 plain과 compose와 alias와 wdir와 files와 image와 old_id를 담는다.
+    """
     node_id, project, service = job["target"], job["project"], job["service"]
     _step(note, "prepare", "컨테이너 조회와 설정을 확인하는 중")
-
-    def pcb(text: str, pct=None) -> None:
-        _detail(note, text, pct)
     if not (NAME_RE.match(project) and NAME_RE.match(service)):
-        return "failed", "project나 service 형식이 올바르지 않습니다"
+        return ("failed", "project나 service 형식이 올바르지 않습니다"), None
     if not REQUEST_RE.match(str(job.get("id"))):
-        return "failed", "작업 번호 형식이 올바르지 않습니다"
+        return ("failed", "작업 번호 형식이 올바르지 않습니다"), None
     nodes = dict(images_nodes(assets))
     if node_id not in nodes:
-        return "failed", "갱신할 수 있는 장비가 아닙니다"
+        return ("failed", "갱신할 수 있는 장비가 아닙니다"), None
     alias = None if nodes[node_id] is None else env.alias_of(node_id, nodes[node_id])
     if alias is not None:
         try:
             busy = env.active_units(alias)
         except Exception:
-            return "failed", "진행 중인 패치 작업을 확인하지 못해 시작하지 않았습니다"
+            return ("failed", "진행 중인 패치 작업을 확인하지 못해 시작하지 않았습니다"), None
         if busy:
-            return "rejected", "이 서버에서 패치 작업이 진행 중이라 시작하지 않았습니다"
+            return ("rejected", "이 서버에서 패치 작업이 진행 중이라 시작하지 않았습니다"), None
     # 요청이 아니라 지금 조회한 결과에서 경로와 이미지를 가져온다.
     pub, full = scan_images_node(node_id, alias, env.images_runner, make_lookup(env.http))
     if pub is None or not pub["scan_ok"]:
-        return "failed", "컨테이너 조회에 실패했습니다"
+        return ("failed", "컨테이너 조회에 실패했습니다"), None
     found = [c for c in full if c["project"] == project and c["service"] == service]
     if not found:
-        return "failed", "해당 서비스의 컨테이너를 찾지 못했습니다"
+        return ("failed", "해당 서비스의 컨테이너를 찾지 못했습니다"), None
     if len(found) > 1:
-        return "failed", "같은 서비스의 컨테이너가 여러 개라 갱신하지 않습니다"
+        return ("failed", "같은 서비스의 컨테이너가 여러 개라 갱신하지 않습니다"), None
     c = found[0]
     if c["status"] in ("local_build", "no_compose", "portainer_stack"):
-        return "failed", "화면에서 갱신할 수 없는 컨테이너입니다(%s)" % c["status"]
+        return ("failed", "화면에서 갱신할 수 없는 컨테이너입니다(%s)" % c["status"]), None
     if "@" in c["image"]:
-        return "failed", "digest로 고정된 이미지는 갱신하지 않습니다"
+        return ("failed", "digest로 고정된 이미지는 갱신하지 않습니다"), None
     wdir, files, image, old_id = c["working_dir"], c["config_files"], c["image"], c["image_id"]
     if alias is None:
         home = LOCAL_HOME.rstrip("/") + "/"
         if not all(env.realpath(p).startswith(home) for p in [wdir] + files):
-            return "failed", "compose 파일이 허용된 폴더 밖에 있습니다"
+            return ("failed", "compose 파일이 허용된 폴더 밖에 있습니다"), None
 
     def plain(args: list, timeout: int = 120) -> tuple:
         if alias is None:
@@ -3561,8 +3653,11 @@ def act_image_update(env: Env, state_dir: Path, assets: dict, job: dict, note) -
         name = "secdash-compose-%s-%s" % (job["id"], stage)
         argv = [DOCKER_BIN, "run", "--rm", "--name", name, "-v", "/var/run/docker.sock:/var/run/docker.sock",
                 "-e", "HOME=" + LOCAL_HOME]
-        for d in sorted({wdir} | {os.path.dirname(f) for f in files}):
-            argv += ["-v", "%s:%s:ro" % (d, d)]
+        try:
+            for d in sorted({wdir} | {os.path.dirname(f) for f in files}):
+                argv += bind_mount(d)
+        except ValueError as exc:
+            return False, str(exc)
         rc, out = env.local(argv + ["-w", wdir, SETTINGS["cli_image"] or CLI_IMAGE, "docker"] + base, timeout)
         if rc == 124:
             rc2, _ = env.local([DOCKER_BIN, "rm", "-f", name], 60)
@@ -3577,8 +3672,11 @@ def act_image_update(env: Env, state_dir: Path, assets: dict, job: dict, note) -
         targets = list(files) + [wdir.rstrip("/") + "/.env"]
         if alias is None:
             argv = [DOCKER_BIN, "run", "--rm", "--entrypoint", "stat"]
-            for d in sorted({wdir} | {os.path.dirname(f) for f in files}):
-                argv += ["-v", "%s:%s:ro" % (d, d)]
+            try:
+                for d in sorted({wdir} | {os.path.dirname(f) for f in files}):
+                    argv += bind_mount(d)
+            except ValueError:
+                return False
             _rc, out = env.local(argv + [SETTINGS["cli_image"] or CLI_IMAGE, "-c", "%Y %n"] + targets, 60)
         else:
             try:
@@ -3598,16 +3696,29 @@ def act_image_update(env: Env, state_dir: Path, assets: dict, job: dict, note) -
 
     ok, out = compose(["config", "--hash", service], 120, "config")
     if not ok and out.startswith("TIMEOUT:"):
-        return "failed", "compose 설정 확인이 시간 초과됐습니다"
+        return ("failed", "compose 설정 확인이 시간 초과됐습니다"), None
     current = parse_config_hash(out, service) if ok else ""
     if not current:
-        return "failed", "compose 설정을 읽지 못했습니다"
+        return ("failed", "compose 설정을 읽지 못했습니다"), None
     if current != c["config_hash"]:
         # compose 버전이 다르면(docker:cli 이미지와 호스트 Docker의 버전 차이나 원격 플러그인 업데이트) 같은 파일도 해시가 달라진다.
         # 그때는 compose 파일과 .env가 컨테이너를 만든 뒤에 바뀌지 않았는지로 다시 판단한다.
         if not files_older_than_container():
-            return "failed", "compose 파일이 바뀌어 화면에서 갱신하지 않음"
+            return ("failed", "compose 파일이 바뀌어 화면에서 갱신하지 않음"), None
         note("compose 버전 차이로 해시 대신 파일 수정 시각으로 확인했습니다")
+    return None, {"c": c, "plain": plain, "compose": compose, "alias": alias, "wdir": wdir, "files": files,
+                  "image": image, "old_id": old_id}
+
+
+def act_image_update(env: Env, state_dir: Path, assets: dict, job: dict, note) -> tuple:
+    fail, ctx = _image_job_prepare(env, state_dir, assets, job, note)
+    if fail:
+        return fail
+    node_id, project, service = job["target"], job["project"], job["service"]
+    plain, compose, image, old_id = ctx["plain"], ctx["compose"], ctx["image"], ctx["old_id"]
+
+    def pcb(text: str, pct=None) -> None:
+        _detail(note, text, pct)
     before = measure_domains(env, assets, node_id)
     _step(note, "backup", "롤백 태그를 붙이는 중")
     repo_name = image.rsplit(":", 1)[0] if ":" in image.rsplit("/", 1)[-1] else image
@@ -3670,9 +3781,352 @@ def act_image_update(env: Env, state_dir: Path, assets: dict, job: dict, note) -
     return "done", "이미지를 갱신했습니다(%s에서 %s로)" % (short_id(old_id), short_id(new_id))
 
 
+def _tilde(path) -> str:
+    """홈 폴더 아래 경로를 ~/ 표기로 바꾼다."""
+    p, home = str(path), str(Path.home())
+    return "~" + p[len(home):] if p.startswith(home + "/") else p
+
+
+def _write_retag_backup(job_id: str, filename: str, data: bytes) -> Path:
+    """원본 compose 파일을 백업 폴더에 쓴다(폴더 0700, 파일 0600). 최근 RETAG_BACKUP_KEEP개만 남긴다."""
+    d = RETAG_BACKUP_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    os.chmod(d, 0o700)
+    path = d / ("%s-%s" % (job_id, filename))
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    os.chmod(path, 0o600)
+    old = sorted((p for p in d.iterdir() if p.is_file() and not p.is_symlink()), key=lambda p: p.stat().st_mtime)
+    for p in old[:-RETAG_BACKUP_KEEP]:
+        try:
+            p.unlink()
+        except OSError:
+            pass
+    return path
+
+
+def _tag_rank(tag: str) -> tuple | None:
+    """태그의 버전 순서 키다: (숫자 튜플, 보안판 번호). 보안판이 아니면 번호는 0이다."""
+    tv = tag_version(tag)
+    if tv is None:
+        return None
+    m = re.search(r"-security-([0-9]+)", tv[1])
+    return tv[0], int(m.group(1)) if m else 0
+
+
+def act_image_retag(env: Env, state_dir: Path, assets: dict, job: dict, note) -> tuple:
+    """KEV로 vulnerable 판정된 버전 고정 컨테이너의 compose 이미지 태그를 한 줄 고치고 다시 띄운다(설계 B3, B7, B8).
+
+    edit 이후에 실패하면 compose 파일을 원본으로 되돌리고 컨테이너도 되돌린다. 파일은 patchd가 직접 쓰지 않고
+    CLI 이미지 컨테이너에서 sha 확인과 함께 쓴다. 원본은 RETAG_BACKUP_DIR에 남긴다.
+    """
+    node_id, project, service, cve = job["target"], job["project"], job["service"], job.get("cve") or ""
+    if node_id != SETTINGS["local_node"]:
+        return "failed", "태그 변경은 관리 호스트의 compose 파일만 할 수 있습니다"
+    if not CVE_RE.match(cve):
+        return "failed", "CVE 번호 형식이 올바르지 않습니다"
+    fail, ctx = _image_job_prepare(env, state_dir, assets, job, note)
+    if fail:
+        return fail
+    if ctx["alias"] is not None:  # 설정의 로컬 노드가 ssh 대상으로도 등록된 경우 등: 원격 장비의 파일은 바꾸지 않는다.
+        return "failed", "태그 변경은 관리 호스트의 compose 파일만 할 수 있습니다"
+    plain, compose, files, image, old_id = ctx["plain"], ctx["compose"], ctx["files"], ctx["image"], ctx["old_id"]
+    cli = SETTINGS["cli_image"] or CLI_IMAGE
+
+    def pcb(text: str, pct=None) -> None:
+        _detail(note, text, pct)
+
+    # 판정을 잠금 안에서 다시 읽어 요청 조건을 확인한다.
+    with state_lock(state_dir):
+        kev = read_json(state_dir / "kev.json")
+    judged: list = []
+    for it in kev.get("items") if isinstance(kev.get("items"), list) else []:
+        if isinstance(it, dict) and it.get("cve") == cve and isinstance(it.get("verdicts"), dict):
+            v = it["verdicts"].get(node_id)
+            for ct in (v.get("containers") if isinstance(v, dict) and isinstance(v.get("containers"), list) else []):
+                if isinstance(ct, dict) and ct.get("project") == project and ct.get("service") == service:
+                    judged.append(ct)
+    if len(judged) > 1:  # 화면 서버와 같은 규칙이다: 판정 행이 정확히 하나일 때만 진행한다.
+        return "failed", "판정 행이 여럿이라 바꾸지 않습니다"
+    entry = judged[0] if judged else None
+    if not (isinstance(entry, dict) and entry.get("state") == "vulnerable" and entry.get("pinned") is True
+            and entry.get("retag") is True and isinstance(entry.get("fix"), str)):
+        return "failed", "지금 판정으로는 태그를 바꿀 수 있는 컨테이너가 아닙니다"
+    if entry.get("image") != image:
+        return "failed", "판정을 낸 뒤 컨테이너의 이미지가 바뀌어 태그를 바꾸지 않았습니다"
+    fix = entry["fix"]
+    last = image.rsplit("/", 1)[-1]
+    repo_name, cur_tag = (image.rsplit(":", 1) if ":" in last else (image, ""))
+    cur, fx = tag_version(cur_tag), tag_version(fix)
+    if not RETAG_FIX_RE.match(fix) or not cur or not fx or len(cur[0]) != 3 or fx[0][:2] != cur[0][:2]:
+        return "failed", "수정 기준 태그가 현재 태그와 같은 갈래의 버전이 아닙니다"
+    ref = parse_image_ref("%s:%s" % (repo_name, fix))
+    if ref is None or ref[3]:
+        return "failed", "이미지 참조 형식이 올바르지 않습니다"
+    # 레지스트리에서 실제 태그를 정한다. 보안판은 01~09를 모두 조회해 가장 높은 번호를 쓴다.
+    lookup = make_lookup(env.http)
+    sec = re.search(r"-security-([0-9]+)", fix)
+    if sec:
+        found = []
+        for n in range(1, 10):
+            tag = fix[:sec.start(1)] + "%02d" % n + fix[sec.end(1):]
+            kind = lookup(ref[0], ref[1], tag)[0]
+            if kind == "ok":
+                found.append(tag)
+            elif kind != "local_build":  # 요청 제한 같은 불완전한 결과로 낮은 판을 고르지 않는다.
+                return "failed", "레지스트리 조회가 완전하지 않아 보안판 번호를 정하지 못했습니다(%s)" % kind
+        if not found:
+            return "failed", "레지스트리에 %s 보안판이 없습니다" % fix
+        new_tag = found[-1]
+    else:
+        if lookup(ref[0], ref[1], fix)[0] != "ok":
+            return "failed", "레지스트리에서 %s 태그를 확인하지 못했습니다" % fix
+        new_tag = fix
+    new_image = "%s:%s" % (repo_name, new_tag)
+    new_ref = parse_image_ref(new_image)
+    if not IMAGE_RE.match(new_image) or new_ref is None or new_ref[3] or not (_tag_rank(new_tag) > _tag_rank(cur_tag)):
+        return "failed", "새 태그가 현재 버전보다 높지 않아 바꾸지 않았습니다"
+    note("새 이미지: %s" % new_image)
+
+    def read_file(path: str, stage: str):
+        name = "secdash-compose-%s-%s" % (job["id"], stage)
+        try:
+            argv = [DOCKER_BIN, "run", "--rm", "--name", name] + bind_mount(os.path.dirname(path)) \
+                + ["--entrypoint", "cat", cli, path]
+        except ValueError:
+            return None
+        rc, out, _err = env.local_bytes(argv, 60, None)
+        if rc == 124:
+            env.local([DOCKER_BIN, "rm", "-f", name], 60)
+        return out if rc == 0 else None
+
+    def write_file(path: str, stage: str, expected_sha: str, data: bytes) -> str:
+        """sha가 맞을 때만 쓴다. ok와 changed(sha 불일치, rc 3)와 failed와 timeout(끊음 확인)과 unconfirmed를 돌려준다."""
+        name = "secdash-compose-%s-%s" % (job["id"], stage)
+        try:
+            argv = [DOCKER_BIN, "run", "-i", "--rm", "--name", name] + bind_mount(os.path.dirname(path), False) \
+                + ["--entrypoint", "sh", cli, "-c", RETAG_WRITE_SCRIPT, "sh", path, expected_sha]
+        except ValueError:
+            return "failed"
+        rc, _out, _err = env.local_bytes(argv, 60, data)
+        if rc == 124:
+            rc2, _o = env.local([DOCKER_BIN, "rm", "-f", name], 60)
+            return "timeout" if rc2 == 0 else "unconfirmed"
+        return "ok" if rc == 0 else ("changed" if rc == 3 else "failed")
+
+    # compose 파일을 읽어 image 줄이 정확히 하나인지 본다.
+    line_re = re.compile(r"""^(\s*image:\s*)(["']?)%s\2(\s*(#.*)?)$""" % re.escape(image))
+    hits: list = []
+    texts: dict = {}
+    for f in files:
+        data = read_file(f, "read")
+        if data is None:
+            return "failed", "compose 파일을 읽지 못했습니다"
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return "failed", "화면에서 바꿀 수 없는 compose 파일 형식입니다"
+        if "\r" in text:
+            return "failed", "화면에서 바꿀 수 없는 compose 파일 형식입니다"
+        texts[f] = (data, text)
+        hits += [(f, i) for i, ln in enumerate(text.split("\n")) if line_re.match(ln)]
+    if len(hits) != 1:
+        return "failed", "compose 파일에서 image 줄을 하나로 정하지 못했습니다(%d줄)" % len(hits)
+    target_file, idx = hits[0]
+    orig, orig_text = texts[target_file]
+    lines = orig_text.split("\n")
+    m = line_re.match(lines[idx])
+    lines[idx] = m.group(1) + m.group(2) + new_image + m.group(2) + m.group(3)
+    new_bytes = "\n".join(lines).encode("utf-8")
+    orig_sha, new_sha = hashlib.sha256(orig).hexdigest(), hashlib.sha256(new_bytes).hexdigest()
+    fname = os.path.basename(target_file)
+
+    def read_config(stage: str):
+        ok, out = compose(["config", "--format", "json"], 120, stage)  # .env 값이 풀려 있으므로 출력은 어디에도 남기지 않는다.
+        if not ok:
+            return None
+        try:
+            cfg = json.loads(out)
+        except ValueError:
+            return None
+        return cfg if isinstance(cfg, dict) and isinstance((cfg.get("services") or {}).get(service), dict) else None
+    cfg_before = read_config("config0")
+    if cfg_before is None or cfg_before["services"][service].get("image") != image:
+        return "failed", "compose 설정을 확인하지 못해 시작하지 않았습니다"
+    before = measure_domains(env, assets, node_id)
+
+    _step(note, "pull", "새 이미지를 받는 중")
+    ok, out = plain(["pull", new_image], 900)
+    if not ok:
+        return "failed", "새 이미지를 받지 못했습니다. 아무것도 바꾸지 않았습니다"
+    ok, out = plain(["image", "inspect", "--format", "{{.Id}}", new_image])
+    new_id = out.strip() if ok else ""
+    if not IMAGE_ID_RE.match(new_id):
+        return "failed", "받은 이미지의 id를 읽지 못했습니다"
+    note("새 이미지 %s를 받았습니다" % short_id(new_id))
+    _step(note, "backup", "롤백 태그를 붙이는 중")
+    stamp = datetime.fromtimestamp(env.now(), tz=timezone.utc).strftime("%Y%m%d%H%M")
+    ok, out = plain(["tag", old_id, "%s:secdash-rollback-%s" % (repo_name, stamp)])
+    if not ok:
+        return "failed", "롤백용 태그를 만들지 못해 시작하지 않았습니다"
+    ok, out = plain(["images", "--format", "{{.Tag}}", repo_name])
+    tags = sorted(t for t in out.split() if ROLLBACK_TAG_RE.match(t)) if ok else []
+    for t in tags[:-2]:
+        plain(["rmi", "%s:%s" % (repo_name, t)])
+    note("롤백 태그를 붙였습니다(%s)" % short_id(old_id))
+
+    _step(note, "edit", "compose 파일의 태그를 바꾸는 중")
+    bak_path = RETAG_BACKUP_DIR / ("%s-%s" % (job["id"], fname))
+    update_job(state_dir, job["id"], env.now(), backup=_tilde(bak_path))
+    try:
+        _write_retag_backup(job["id"], fname, orig)
+    except OSError:
+        return "failed", "백업을 쓰지 못해 compose 파일을 바꾸지 않았습니다"
+    note("원본을 백업했습니다: %s" % _tilde(bak_path))
+    where = "백업: %s" % bak_path.name
+
+    restored = "compose 파일을 원래대로 복원했습니다"
+
+    def restore(expected_sha: str) -> str:
+        """sha가 expected_sha인 파일을 원본으로 되돌린다. 문구 조각을 돌려준다."""
+        res = write_file(target_file, "restore", expected_sha, orig)
+        if res == "timeout":
+            # 쓰던 프로세스는 끊었으니 파일을 다시 읽어 원본이면 끝이고 아니면 지금 sha로 한 번 더 되돌린다.
+            cur = read_file(target_file, "recheck")
+            if cur == orig:
+                res = "ok"
+            elif cur is not None:
+                res = write_file(target_file, "restore", hashlib.sha256(cur).hexdigest(), orig)
+        if res == "ok":
+            flags["file_back"] = True
+            note("compose 파일을 원본으로 복원했습니다")
+            return restored
+        note("복원하지 못했습니다(%s). 전체 백업 경로: %s" % (res, _tilde(bak_path)))
+        if res == "changed":
+            return "복원 중 파일이 다른 내용으로 바뀐 것을 발견해 복원하지 않았습니다. " + where
+        return "compose 파일을 복원하지 못했습니다. " + where
+
+    def reconcile_text() -> str:
+        """쓰기 결과가 불확실할 때(B8) 파일을 다시 읽어 원본이면 그대로 두고 아니면 지금 sha를 기대값으로 복원한다."""
+        cur = read_file(target_file, "recheck")
+        if cur is None:
+            return "파일 상태를 확인하지 못했습니다. " + where
+        if cur == orig:
+            return "파일은 원본 그대로입니다"
+        return restore(hashlib.sha256(cur).hexdigest())
+
+    def reconcile(reason: str) -> tuple:
+        return "failed", "%s. %s" % (reason, reconcile_text())
+
+    def fit(head: str, middle: str, tail: str) -> str:
+        """결과 문구가 LOG_WIDTH에서 잘려도 뒤쪽(백업 이름)이 남도록 가운데 사유를 줄인다."""
+        room = LOG_WIDTH - len(head) - len(tail)
+        return head + (middle if len(middle) <= room else middle[:max(room - 1, 0)] + "…") + tail
+
+    def container_back(reason: str) -> bool:
+        """파일이 이미 원본일 때 컨테이너를 이전 이미지로 되돌린다. 되돌리고 확인까지 마치면 True다."""
+        _step(note, "rollback", "이전 이미지로 되돌리는 중")
+        note("롤백합니다: " + reason)
+        flags["container_back"] = True
+        okt, _o = plain(["tag", old_id, image])
+        okc = False
+        if okt:
+            okc, _o = compose(["up", "-d", "--no-deps", "--pull", "never", "--force-recreate", service], 300, "rollback")
+        if okt and okc:
+            okh, info, img = wait_container(env, plain, project, service, pcb)
+            if okh and img == old_id:
+                _done_step(note)
+                return True
+            note("롤백 뒤 확인 실패: " + info)
+        _fail_step(note)
+        return False
+
+    def rollback(reason: str) -> tuple:
+        _fail_step(note)
+        _step(note, "rollback", "이전 이미지로 되돌리는 중")
+        r = restore(new_sha)
+        if r != restored:
+            _fail_step(note)
+            return "failed", fit("갱신 실패, 컨테이너는 롤백하지 않음: ", reason, ". " + r)
+        if container_back(reason):
+            return "failed", fit("갱신 실패, 롤백함: ", reason, "")
+        return "failed", fit("갱신 실패, 롤백도 실패: ", reason, "")
+
+    flags = {"file_back": False, "container_back": False}  # 파일을 원본으로 되돌렸는가, 컨테이너 롤백을 시작했는가.
+    written = False   # 쓴 내용을 다시 읽어 확인했는가. 이 뒤의 예외는 우리가 쓴 내용 기준으로 복원한다.
+    up_tried = False  # up을 시작했는가. 했다면 파일을 복원한 뒤 컨테이너도 되돌린다.
+    try:
+        update_job(state_dir, job["id"], env.now(), edited=True)
+        res = write_file(target_file, "edit", orig_sha, new_bytes)
+        if res == "changed":
+            return "failed", "compose 파일이 그 사이 바뀌어 아무것도 바꾸지 않았습니다"
+        if res == "unconfirmed":
+            return "failed", "파일 쓰기가 시간 초과됐고 중단을 확인하지 못해 더 변경하지 않았습니다. 직접 확인이 필요합니다. " + where
+        if res != "ok":
+            return reconcile("compose 파일 쓰기에 실패했습니다" + ("(시간 초과)" if res == "timeout" else ""))
+        if read_file(target_file, "verify-write") != new_bytes:
+            return reconcile("쓴 내용이 읽은 내용과 다릅니다")
+        written = True
+        cfg_after = read_config("config1")
+        expect = json.loads(json.dumps(cfg_before))
+        expect["services"][service]["image"] = new_image
+        if cfg_after != expect:
+            return "failed", "compose 설정 확인이 어긋나 바꾸지 않았습니다. " + restore(new_sha)
+        _step(note, "up", "컨테이너를 다시 띄우는 중")
+        up_tried = True
+        ok, out = compose(["up", "-d", "--no-deps", "--pull", "never", service], 300, "up")
+        if not ok:
+            if out == "TIMEOUT:unconfirmed":
+                return "failed", "컨테이너 재생성이 시간 초과됐고 중단을 확인하지 못해 파일도 컨테이너도 건드리지 않았습니다. 직접 확인이 필요합니다. " + where
+            return rollback("컨테이너 재생성이 시간 초과됐습니다" if out.startswith("TIMEOUT:") else "컨테이너를 다시 만들지 못했습니다")
+        _step(note, "verify", "컨테이너 상태를 확인하는 중")
+        okh, info, img = wait_container(env, plain, project, service, pcb)
+        if not okh:
+            return rollback(info)
+        if img != new_id:
+            return rollback("새 컨테이너의 이미지가 받은 이미지와 다릅니다")
+        bad = failed_domains(env, before, pcb)
+        if bad:
+            return rollback("도메인 응답이 나빠졌습니다: " + ", ".join(bad[:5]))
+    except Exception as exc:
+        # 예외를 다시 올리지 않고 실패로 돌려준다. 원문은 note에만 남기고 결과 문구에는 예외 형 이름만 쓴다.
+        kind = type(exc).__name__[:40]
+        try:
+            note("예외로 끝났습니다: %s: %s" % (kind, str(exc)[:80]))
+        except Exception:
+            pass
+        head = "예외로 끝났습니다(%s). " % kind
+        try:
+            if flags["file_back"]:
+                # 롤백 도중의 예외다. 파일은 이미 원본이므로 다시 복원하지 않고 컨테이너 롤백도 한 번 더 하지 않는다.
+                frag = restored + (". 컨테이너 롤백 중 예외가 나서 컨테이너 상태는 직접 확인이 필요합니다"
+                                   if flags["container_back"] else "")
+            elif not written:
+                frag = reconcile_text()
+            else:
+                frag = restore(new_sha)
+                if up_tried and frag == restored:
+                    _fail_step(note)
+                    try:
+                        back = container_back("예외로 끝났습니다(%s)" % kind)
+                    except Exception:
+                        back = False
+                    frag += ". " + ("컨테이너를 이전 이미지로 롤백했습니다" if back else "컨테이너 롤백은 실패했습니다")
+        except Exception:
+            frag = "파일 상태를 확인하지 못했습니다"
+        return "failed", head + frag + ("" if where in frag else ". " + where)
+    ro = "으로" if new_tag[-1:] in "036" else "로"  # 숫자 0, 3, 6은 받침이 ㄹ이 아니어서 '으로'를 쓴다.
+    msg = "%s 태그를 %s에서 %s%s 바꾸고 갱신했습니다. %s의 %s이 바뀌었습니다." % (service, cur_tag, new_tag, ro, project, fname)
+    if sec:
+        msg += " 보안판 번호는 확인하지 않았습니다."
+    note("바뀐 파일: %s" % target_file)
+    return "done", msg + " Git 저장소라면 커밋하세요."
+
+
 EXECUTORS = {
     "rescan": act_rescan, "os_security": act_packages, "os_all": act_packages,
-    "reboot": act_reboot, "image_update": act_image_update,
+    "reboot": act_reboot, "image_update": act_image_update, "image_retag": act_image_retag,
 }
 
 
@@ -3680,7 +4134,7 @@ EXECUTORS = {
 
 def job_label(job: dict) -> str:
     base = LABELS.get(job.get("action"), "알 수 없는 작업")
-    if job.get("action") == "image_update":
+    if job.get("action") in ("image_update", "image_retag"):
         return "%s %s/%s" % (base, job.get("project"), job.get("service"))
     return base
 
@@ -3690,7 +4144,7 @@ def estimate_seconds(state_dir: Path, job: dict) -> int:
     if a in ("os_security", "os_all"):
         node = (read_json(state_dir / "patch.json").get("nodes") or {}).get(job.get("target")) or {}
         return PATCH_TIMEOUT_DNF if node.get("os") == "dnf" else PATCH_TIMEOUT
-    return {"rescan": 1800, "reboot": 900}.get(a, 1500)
+    return {"rescan": 1800, "reboot": 900, "image_retag": 1800}.get(a, 1500)
 
 
 def refresh_after(env: Env, state_dir: Path, assets: dict, job: dict, note) -> None:
@@ -3700,7 +4154,7 @@ def refresh_after(env: Env, state_dir: Path, assets: dict, job: dict, note) -> N
         node = find_ssh_node(assets, job["target"])
         if node is not None:
             rescan_node(state_dir, node, env.runner, env.alias_of, env.now)
-    elif a == "image_update":
+    elif a in ("image_update", "image_retag"):
         rescan_images_node(state_dir, job["target"], assets, env.images_runner, env.alias_of, env.http, env.now)
         try:  # 갱신한 컨테이너의 버전으로 KEV 판정을 다시 계산한다. 실패해도 조회 결과에는 영향이 없다.
             refresh_verdicts(state_dir, assets.get("software") or [], env.nvd_http, env.now, env.sleep)
@@ -3781,6 +4235,8 @@ def _jobs_locked(state_dir: Path, assets: dict, env: Env) -> int:
                     st["state"] = "failed"
             j["step_detail"], j["progress"] = None, None
             j["result"] = "프로세스가 중단돼 결과를 알 수 없습니다. 원격 작업은 끝까지 실행됐을 수 있습니다"
+            if j.get("action") == "image_retag" and j.get("edited"):
+                j["result"] += ". compose 파일이 바뀌었을 수 있음, 백업: %s" % (j.get("backup") or "알 수 없음")
         if dead:
             save_jobs(state_dir, jobs, env.now())
     for j in dead:
@@ -3806,7 +4262,7 @@ def _jobs_locked(state_dir: Path, assets: dict, env: Env) -> int:
             update_job(state_dir, job["id"], t, status="rejected", finished=int(t), result=REASONS["action"])
             continue
         local = SETTINGS["local_node"]
-        if job["action"] == "image_update" and local and job["target"] == local and not env.docker_ready():
+        if job["action"] in ("image_update", "image_retag") and local and job["target"] == local and not env.docker_ready():
             skipped.add(job["id"])  # 관리 호스트 Docker가 아직 안 떴다. 큐에 남기고 다음 분에 다시 본다.
             continue
         if ran and (t - started) + estimate_seconds(state_dir, job) > JOBS_BUDGET:

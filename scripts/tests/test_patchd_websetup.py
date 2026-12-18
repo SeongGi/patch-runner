@@ -7,6 +7,7 @@ import fcntl
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -201,6 +202,22 @@ class IngestTest(Base):
 
     def test_setup_check_is_not_a_job_action(self):
         self.assertNotIn("setup_check", patchd.ACTIONS)
+
+    def test_patchd_and_screen_server_actions_match(self):
+        """patchd의 ACTIONS와 화면 서버 patch.py의 ACTIONS는 setup_check(화면에만 있음)만 다르다.
+
+        화면 쪽에 image_retag가 합쳐지기 전에는 이 시험이 실패할 수 있다.
+        """
+        root = Path(__file__).resolve().parents[2]
+        # 이 저장소는 docs/패치실행/homepage/에, 공개 저장소는 web/에 화면 서버가 있다.
+        path = next(p for p in (root / "docs" / "패치실행" / "homepage" / "patch.py", root / "web" / "patch.py") if p.exists())
+        src = path.read_text(encoding="utf-8")
+        m = re.search(r"^ACTIONS = \((.*?)\)", src, re.M)
+        self.assertTrue(m)
+        screen = set(re.findall(r'"([a-z_]+)"', m.group(1)))
+        self.assertEqual(screen - {"setup_check"}, set(patchd.ACTIONS))
+        ok = re.search(r"^IMAGE_OK = \((.*?)\)", src, re.M)
+        self.assertEqual(tuple(re.findall(r'"([a-z_]+)"', ok.group(1))), patchd.IMAGE_OK)
 
     def assert_rejected(self, rid=RID, **over):
         path = self.put(rid, **over)

@@ -19,7 +19,7 @@ PREFIX = "/patch"
 PAGE = pathlib.Path(__file__).with_name("patch.html")
 MAX_BODY = 4096
 MAX_STATE_BYTES = 5_000_000
-ACTIONS = ("rescan", "os_security", "os_all", "reboot", "image_update", "vuln_ack", "vuln_unack", "setup_check")
+ACTIONS = ("rescan", "os_security", "os_all", "reboot", "image_update", "image_retag", "vuln_ack", "vuln_unack", "setup_check")
 IMAGE_OK = ("update_available", "up_to_date", "unknown", "rate_limited")
 CVE_RE = re.compile(r"^CVE-[0-9]{4}-[0-9]{4,}$")
 NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
@@ -294,6 +294,55 @@ def setup_busy(cfg, now=None):
     return False
 
 
+def validate_retag(payload, target, images, kev, clean):
+    """image_retag 요청을 검사한다. kev.json 판정이 그 컨테이너의 태그 변경을 허용할 때만 받는다. 목표 태그는 요청에 담지 않는다."""
+    project = payload.get("project")
+    service = payload.get("service")
+    cve = payload.get("cve")
+    if not (isinstance(project, str) and NAME_RE.match(project) and isinstance(service, str) and NAME_RE.match(service)):
+        return (400, MSG_FORMAT), None
+    if not (isinstance(cve, str) and CVE_RE.match(cve)):
+        return (400, MSG_FORMAT), None
+    items = (kev or {}).get("items")
+    item = next((k for k in (items if isinstance(items, list) else []) if isinstance(k, dict) and k.get("cve") == cve), None)
+    if item is None:
+        return (400, MSG_CVE), None
+    verdicts = item.get("verdicts")
+    verdict = verdicts.get(target) if isinstance(verdicts, dict) else None
+    if not isinstance(verdict, dict):
+        return (400, MSG_TARGET), None
+    judged = [
+        c
+        for c in (verdict.get("containers") if isinstance(verdict.get("containers"), list) else [])
+        if isinstance(c, dict) and c.get("project") == project and c.get("service") == service
+    ]
+    if not judged:
+        return (400, MSG_CONTAINER), None
+    # 같은 컨테이너의 판정 행이 둘 이상이면 어느 행을 따를지 정할 수 없어 거절한다(patchd 실행기도 같은 규칙이다).
+    row = judged[0]
+    if len(judged) != 1 or not (
+        row.get("state") == "vulnerable" and row.get("pinned") is True and row.get("retag") is True
+        and isinstance(row.get("fix"), str) and row["fix"].strip()
+    ):
+        return (400, MSG_DISABLED), None
+    nodes = (images or {}).get("nodes")
+    node = nodes.get(target) if isinstance(nodes, dict) else None
+    containers = node.get("containers") if isinstance(node, dict) else None
+    found = [
+        c
+        for c in (containers if isinstance(containers, list) else [])
+        if isinstance(c, dict) and c.get("project") == project and c.get("service") == service
+    ]
+    if not found:
+        return (400, MSG_CONTAINER), None
+    if not any(c.get("status") in IMAGE_OK for c in found):
+        return (400, MSG_DISABLED), None
+    clean["project"] = project
+    clean["service"] = service
+    clean["cve"] = cve
+    return None, clean
+
+
 def validate(payload, patch, images, kev=None, acks=None):
     """요청을 지금 상태 파일과 버튼 활성 규칙에 맞춰 검사한다. 통과하면 (None, 정리한 요청)을 돌려준다."""
     if not isinstance(payload, dict):
@@ -305,9 +354,9 @@ def validate(payload, patch, images, kev=None, acks=None):
     if action == "setup_check":
         return validate_setup(payload)
     allowed_keys = {"action", "target"}
-    if action == "image_update":
+    if action in ("image_update", "image_retag"):
         allowed_keys |= {"project", "service"}
-    if action in VULN_ACTIONS:
+    if action in VULN_ACTIONS or action == "image_retag":
         allowed_keys |= {"cve"}
     if set(payload) - allowed_keys or not isinstance(target, str):
         return (400, MSG_FORMAT), None
@@ -336,6 +385,9 @@ def validate(payload, patch, images, kev=None, acks=None):
             return (400, MSG_NOT_ACKED), None
         clean["cve"] = cve
         return None, clean
+
+    if action == "image_retag":
+        return validate_retag(payload, target, images, kev, clean)
 
     if action == "image_update":
         project = payload.get("project")

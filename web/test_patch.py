@@ -530,6 +530,138 @@ class PatchServerTest(unittest.TestCase):
         resp, body = self.post({"action": "vuln_ack", "target": "nas", "cve": "CVE-2024-10441"})
         self.assertEqual((resp.status, body["error"]), (400, patch.MSG_CVE))
 
+    # POST: 컨테이너 태그 변경(image_retag)
+
+    RETAG = {"action": "image_retag", "target": "hub1", "project": "secdash", "service": "grafana", "cve": "CVE-2025-4123"}
+
+    def write_retag_state(self, **over):
+        """hub1에 취약하고 태그가 고정된 grafana 컨테이너 하나를 둔다. over는 판정 컨테이너 항목의 값을 바꾼다."""
+        row = {"name": "secdash-grafana-1", "project": "secdash", "service": "grafana", "image": "grafana/grafana-oss:11.6.0",
+               "version": "11.6.0", "state": "vulnerable", "pinned": True, "fix": "11.6.1-security-01", "retag": True, "reason": ""}
+        row.update(over)
+        item = {"cve": "CVE-2025-4123", "matched": True, "nodes": ["hub1"], "software": ["Grafana"], "os_package": False,
+                "verdicts": {"hub1": {"state": "vulnerable", "source": "container", "containers": [row]}}}
+        write_json(self.state / "kev.json", {"catalog_version": "x", "days": 30, "generated_at": 1, "items": [item]})
+        write_json(self.state / "images.json", {"generated_at": 1, "nodes": {"hub1": {"scan_ok": True, "error": "", "containers": [
+            container("secdash-grafana-1", "secdash", "grafana", "up_to_date")]}}})
+
+    def test_image_retag_writes_request_without_target_tag(self):
+        self.write_retag_state()
+        resp, body = self.post(self.RETAG)
+        self.assertEqual(resp.status, 201, body)
+        record = json.loads(self.request_files()[0].read_text(encoding="utf-8"))
+        record.pop("created")
+        self.assertEqual(record, dict(self.RETAG, id=body["id"], email="owner@example.com"))
+        self.assertNotIn("fix", record)
+        self.assertNotIn("tag", record)
+
+    def test_image_retag_refuses_what_the_verdict_does_not_allow(self):
+        cases = [
+            ({"retag": False}, patch.MSG_DISABLED),
+            ({"fix": None}, patch.MSG_DISABLED),
+            ({"fix": ""}, patch.MSG_DISABLED),
+            ({"fix": 11}, patch.MSG_DISABLED),
+            ({"state": "patched"}, patch.MSG_DISABLED),
+            ({"pinned": False}, patch.MSG_DISABLED),
+            ({"project": "other"}, patch.MSG_CONTAINER),  # 판정에 같은 project와 service가 없음
+        ]
+        for over, message in cases:
+            self.write_retag_state(**over)
+            resp, body = self.post(self.RETAG)
+            self.assertEqual((resp.status, body["error"]), (400, message), over)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_image_retag_refuses_missing_cve_target_kev_and_container(self):
+        self.write_retag_state()
+        cases = [
+            (dict(self.RETAG, cve="CVE-2099-99999"), patch.MSG_CVE),
+            (dict(self.RETAG, target="nas"), patch.MSG_TARGET),
+            (dict(self.RETAG, service="web"), patch.MSG_CONTAINER),
+        ]
+        for payload, message in cases:
+            resp, body = self.post(payload)
+            self.assertEqual((resp.status, body["error"]), (400, message), payload)
+        # images.json에 같은 컨테이너가 없거나 상태가 갱신 대상이 아니면 거절한다.
+        write_json(self.state / "images.json", {"nodes": {"hub1": {"scan_ok": True, "containers": []}}})
+        self.assertEqual(self.post(self.RETAG)[1]["error"], patch.MSG_CONTAINER)
+        write_json(self.state / "images.json", {"nodes": {"hub1": {"scan_ok": True, "containers": [
+            container("secdash-grafana-1", "secdash", "grafana", "pinned")]}}})
+        self.assertEqual(self.post(self.RETAG)[1]["error"], patch.MSG_DISABLED)
+        (self.state / "kev.json").unlink()
+        self.assertEqual(self.post(self.RETAG)[1]["error"], patch.MSG_CVE)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_image_retag_refuses_bad_format_and_unknown_keys(self):
+        self.write_retag_state()
+        cases = [
+            {k: v for k, v in self.RETAG.items() if k != "cve"},
+            {k: v for k, v in self.RETAG.items() if k != "project"},
+            {k: v for k, v in self.RETAG.items() if k != "service"},
+            dict(self.RETAG, cve="cve-2025-4123"),
+            dict(self.RETAG, cve=5),
+            dict(self.RETAG, project="a b"),
+            dict(self.RETAG, service="g;ls"),
+            dict(self.RETAG, tag="11.6.1"),
+            dict(self.RETAG, fix="11.6.1-security-01"),
+            dict(self.RETAG, image="x:1"),
+        ]
+        for payload in cases:
+            resp, body = self.post(payload)
+            self.assertEqual((resp.status, body["error"]), (400, patch.MSG_FORMAT), payload)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_image_retag_duplicate_is_409_and_image_update_is_separate(self):
+        self.write_retag_state()
+        self.assertEqual(self.post(self.RETAG)[0].status, 201)
+        resp, body = self.post(self.RETAG)
+        self.assertEqual((resp.status, body["error"]), (409, patch.MSG_DUP))
+        # 같은 컨테이너의 이미지 갱신은 요청 키가 달라 중복이 아니다.
+        self.assertEqual(self.post({"action": "image_update", "target": "hub1", "project": "secdash", "service": "grafana"})[0].status, 201)
+        self.assertEqual(len(self.request_files()), 2)
+
+    def test_image_retag_requests_show_up_in_status_with_cve(self):
+        self.write_retag_state()
+        self.post(self.RETAG)
+        pending = json.loads(self.get("/patch/api/status")[1])["requests"]
+        self.assertEqual([(p["action"], p["project"], p["service"], p["cve"]) for p in pending], [("image_retag", "secdash", "grafana", "CVE-2025-4123")])
+
+    def test_image_retag_judges_the_requested_service_not_another_one(self):
+        # 판정에는 grafana만 있고 images.json에는 grafana와 web이 모두 갱신 대상 상태여도 web 요청은 판정 검사에서 거절한다.
+        self.write_retag_state()
+        write_json(self.state / "images.json", {"nodes": {"hub1": {"scan_ok": True, "containers": [
+            container("secdash-grafana-1", "secdash", "grafana", "up_to_date"),
+            container("secdash-web-1", "secdash", "web", "up_to_date")]}}})
+        resp, body = self.post(dict(self.RETAG, service="web"))
+        self.assertEqual((resp.status, body["error"]), (400, patch.MSG_CONTAINER))
+        self.assertEqual(self.post(self.RETAG)[0].status, 201)
+
+    def test_image_retag_ignores_images_of_other_services_and_projects(self):
+        # images.json에 같은 project와 service의 컨테이너가 없고 다른 서비스나 프로젝트만 있으면 찾을 수 없음으로 거절한다.
+        self.write_retag_state()
+        write_json(self.state / "images.json", {"nodes": {"hub1": {"scan_ok": True, "containers": [
+            container("secdash-web-1", "secdash", "web", "up_to_date"),
+            container("other-grafana-1", "other", "grafana", "up_to_date")]}}})
+        resp, body = self.post(self.RETAG)
+        self.assertEqual((resp.status, body["error"]), (400, patch.MSG_CONTAINER))
+        self.assertEqual(self.leftovers(), [])
+
+    def test_image_retag_refuses_two_verdict_rows_for_one_container(self):
+        # 같은 project와 service의 판정 행이 둘 이상이면 하나가 허용이어도 거절한다.
+        self.write_retag_state()
+        path = self.state / "kev.json"
+        kev = json.loads(path.read_text(encoding="utf-8"))
+        rows = kev["items"][0]["verdicts"]["hub1"]["containers"]
+        for extra in (dict(rows[0], name="secdash-grafana-2"), dict(rows[0], name="secdash-grafana-2", retag=False, fix=None)):
+            kev["items"][0]["verdicts"]["hub1"]["containers"] = [rows[0], extra]
+            write_json(path, kev)
+            resp, body = self.post(self.RETAG)
+            self.assertEqual((resp.status, body["error"]), (400, patch.MSG_DISABLED), extra)
+        self.assertEqual(self.leftovers(), [])
+        # 일치 행이 하나로 줄면 다시 받는다. 다른 서비스의 행은 세지 않는다.
+        kev["items"][0]["verdicts"]["hub1"]["containers"] = [rows[0], dict(rows[0], service="web", retag=False)]
+        write_json(path, kev)
+        self.assertEqual(self.post(self.RETAG)[0].status, 201)
+
     def test_status_includes_acks(self):
         self.assertIsNone(json.loads(self.get("/patch/api/status")[1])["acks"])
         self.write_acks(["nas|CVE-2024-10441"])
@@ -1019,6 +1151,7 @@ function probe(state) {
 }
 function ask2(action, target, ctx) { return describe(action, target, ctx); }
 function stale(j) { return isStale(j); }
+function jobText(state, j) { st = state; return jobAction(j); }
 function bulk(state, id, busy) {
   st = state; sending = busy === true;
   const m = buildDevices().find((x) => x.id === id);
@@ -1039,7 +1172,7 @@ async function flow(state, id, bulkMode, agree) {
 }
 function sendAll(state, id) { const b = bulk(state, id); return sendBulk(id, b.targets); }
 `;
-vm.runInContext(script + '\n' + probe + '\nglobalThis.probe = probe; globalThis.click = click; globalThis.ask2 = ask2; globalThis.stale = stale; globalThis.bulk = bulk; globalThis.pickTheme = pickTheme; globalThis.sendAll = sendAll; globalThis.flow = flow; globalThis.setNow = (v) => { st = v; };\n', ctx);
+vm.runInContext(script + '\n' + probe + '\nglobalThis.probe = probe; globalThis.click = click; globalThis.ask2 = ask2; globalThis.stale = stale; globalThis.jobText = jobText; globalThis.euRo = euRo; globalThis.bulk = bulk; globalThis.pickTheme = pickTheme; globalThis.sendAll = sendAll; globalThis.flow = flow; globalThis.setNow = (v) => { st = v; };\n', ctx);
 (async () => {
 const out = [];
 for (const c of input) out.push(await (async () => {
@@ -1049,6 +1182,8 @@ for (const c of input) out.push(await (async () => {
   if (c.kind === 'flow') { net.replies = [...c.replies]; net.sent = []; const r = await ctx.flow(c.state, c.id, c.bulk, c.agree); return { ...r, sent: net.sent.length }; }
   if (c.kind === 'send') { net.replies = [...c.replies]; net.sent = []; const r = await ctx.sendAll(c.state, c.id); return { ...r, sent: net.sent }; }
   if (c.kind === 'describe') { ctx.setNow(c.state); return ctx.ask2(c.action, c.target, c.ctx); }
+  if (c.kind === 'jobtext') return ctx.jobText(c.state, c.job);
+  if (c.kind === 'euro') return ctx.euRo(c.word);
   if (c.kind === 'stale') { ctx.setNow(c.state); return ctx.stale(c.job); }
   return ctx.probe(c.state);
 })());
@@ -1113,12 +1248,12 @@ class PageBehaviorTest(unittest.TestCase):
     # 컨테이너 판정(patchd container_node_verdicts가 kev 항목의 verdicts[노드]에 붙이는 값)으로 만든 화면 시험용 자료다.
     # 이유 문구는 백엔드가 바꿀 수 있어 시험은 화면 분기를 본다. 문구는 일부만 확인한다.
     def cverdict(self, state="patched", version="13.0.2", pinned=True, reason="", patched_by=None, security_tag=False,
-                 affected_max="12.0.0", fixed=None, project="secdash", service="grafana", image=None, **over):
+                 affected_max="12.0.0", fixed=None, project="secdash", service="grafana", image=None, fix=None, retag=False, **over):
         image = image or "grafana/grafana-oss:%s" % version
         if state == "patched" and patched_by is None:
             patched_by = "above_max"
         row = {"name": "secdash-grafana-1", "project": project, "service": service, "image": image, "version": version, "state": state,
-               "pinned": pinned, "fix": None, "reason": reason, "affected_max": affected_max, "patched_by": patched_by,
+               "pinned": pinned, "fix": fix, "retag": retag, "reason": reason, "affected_max": affected_max, "patched_by": patched_by,
                "security_tag": security_tag}
         v = {"state": state, "source": "container", "product": "Grafana", "version": version,
              "fixed": list(fixed or []), "read_at": 1_800_000_000 - 60, "reason": reason, "affected_max": affected_max,
@@ -1221,6 +1356,145 @@ class PageBehaviorTest(unittest.TestCase):
         self.assertIn("할 일: 수정 버전은 NVD에서 확인하세요.", text)
         self.assertNotIn("compose 파일에서", text)
         self.assertEqual([b["text"] for b in d["vulnButtons"]], ["이미 조치함"])
+
+    # 태그 변경(image_retag) 버튼
+
+    def retag_verdict(self, **over):
+        kw = dict(version="11.6.0", fix="11.6.1-security-01", retag=True)
+        kw.update(over)
+        return self.cverdict("vulnerable", **kw)
+
+    def retag_state(self, verdict=None, **over):
+        return self.mac_state(verdict or self.retag_verdict(), image="grafana/grafana-oss:11.6.0", **over)
+
+    def test_retag_true_shows_description_button_and_ack(self):
+        d = self.hub1(self.retag_verdict())
+        self.assertEqual((d["vulns"], d["level"]), (["open"], "red"))
+        text = self.flat(d["text"])
+        self.assertIn("할 일: secdash 프로젝트 compose 파일의 grafana 서비스 태그를 바꾸고 이미지를 받아 다시 띄웁니다. 데이터 백업 없이 진행합니다.", text)
+        self.assertEqual([b["text"] for b in d["vulnButtons"]], ["태그를 11.6.1-security-01 이상 보안판으로 바꾸고 갱신", "이미 조치함"])
+        self.assertTrue(all(not b["disabled"] for b in d["vulnButtons"]))
+        self.assertNotIn("이미지 갱신을 누르세요", text)
+
+    def test_retag_button_sends_project_service_and_cve_but_no_tag(self):
+        r = self.click(self.retag_state(), "태그를 11.6.1-security-01 이상 보안판으로 바꾸고 갱신")
+        self.assertTrue(r["clicked"])
+        self.assertEqual(r["sent"], [{"action": "image_retag", "target": "hub1", "project": "secdash", "service": "grafana", "cve": "CVE-2025-4123"}])
+        r = self.click(self.retag_state(), "이미 조치함")
+        self.assertEqual(r["sent"], [{"action": "vuln_ack", "target": "hub1", "cve": "CVE-2025-4123"}])
+
+    def test_retag_button_is_disabled_while_the_same_request_waits(self):
+        label = "태그를 11.6.1-security-01 이상 보안판으로 바꾸고 갱신"
+        waiting = [{"action": "image_retag", "target": "hub1", "project": "secdash", "service": "grafana", "cve": "CVE-2025-4123"}]
+        state = self.retag_state(requests=waiting)
+        d = self.run_cases([{"kind": "probe", "state": state}])[0]["devs"][0]
+        b = {x["text"]: x for x in d["vulnButtons"]}
+        self.assertTrue(b[label]["disabled"])
+        self.assertIn("이미 대기 중", b[label]["title"])
+        self.assertIn("태그 변경 요청이 접수되어", self.flat(d["text"]))
+        self.assertIn("가져가기를 기다리는 중입니다", self.flat(d["text"]))
+        self.assertNotIn("조치함 요청이 접수되어", self.flat(d["text"]))
+        self.assertEqual(self.click(state, label), {"found": True, "clicked": False, "sent": []})
+        # 같은 장비의 다른 CVE 요청은 이 버튼을 막지 않는다.
+        other = [dict(waiting[0], cve="CVE-2025-9999")]
+        d = self.run_cases([{"kind": "probe", "state": self.retag_state(requests=other)}])[0]["devs"][0]
+        self.assertFalse({x["text"]: x for x in d["vulnButtons"]}[label]["disabled"])
+
+    def test_ack_waiting_text_is_unchanged_for_vuln_ack(self):
+        waiting = [{"action": "vuln_ack", "target": "hub1", "cve": "CVE-2025-4123"}]
+        d = self.run_cases([{"kind": "probe", "state": self.retag_state(requests=waiting)}])[0]["devs"][0]
+        text = self.flat(d["text"])
+        self.assertIn("조치함 요청이 접수되어", text)
+        self.assertIn("반영하기를 기다리는 중입니다", text)
+        self.assertNotIn("태그 변경 요청이 접수되어", text)
+
+    def test_retag_false_with_fix_names_the_concrete_tag(self):
+        text = self.flat(self.hub1(self.cverdict("vulnerable", version="11.6.0", fix="11.6.1-security-01", retag=False))["text"])
+        self.assertIn("할 일: secdash 프로젝트 compose 파일에서 grafana 서비스의 image 태그를 11.6.1-security-01로 바꾼 뒤 이미지 갱신을 누르세요.", text)
+        self.assertNotIn("보다 높은 버전", text)
+        d = self.hub1(self.cverdict("vulnerable", version="11.6.0", fix="11.6.1-security-01", retag=False))
+        self.assertEqual([b["text"] for b in d["vulnButtons"]], ["이미 조치함"])
+
+    def test_retag_false_without_fix_keeps_the_old_guidance(self):
+        text = self.flat(self.hub1(self.cverdict("vulnerable", version="11.6.0", retag=False))["text"])
+        self.assertIn("image 태그를 12.0.0보다 높은 버전이나 같은 갈래의 수정판으로 바꾼 뒤 이미지 갱신을 누르세요.", text)
+
+    def test_retag_true_without_fix_has_no_retag_button(self):
+        d = self.hub1(self.retag_verdict(fix=None))
+        self.assertEqual([b["text"] for b in d["vulnButtons"]], ["이미 조치함"])
+
+    def test_two_verdict_rows_for_one_container_show_no_retag_button(self):
+        v = self.retag_verdict()
+        v["containers"].append(dict(v["containers"][0], name="secdash-grafana-2"))
+        d = self.hub1(v)
+        self.assertEqual([b["text"] for b in d["vulnButtons"]], ["이미 조치함"])
+
+    def test_retag_button_label_without_security_tag(self):
+        d = self.hub1(self.retag_verdict(fix="11.6.1"))
+        self.assertEqual([b["text"] for b in d["vulnButtons"]], ["태그를 11.6.1로 바꾸고 갱신", "이미 조치함"])
+        self.assertNotIn("보안판", d["vulnButtons"][0]["text"])
+
+    def test_retag_confirmation_dialog_text(self):
+        c = {"name": "secdash-grafana-1", "project": "secdash", "service": "grafana", "image": "grafana/grafana-oss:11.6.0",
+             "version": "11.6.0", "fix": "11.6.1-security-01", "retag": True}
+        got = self.run_cases([{"kind": "describe", "state": page_state(), "action": "image_retag", "target": "hub1",
+                               "ctx": {"container": c, "vuln": {"cve": "CVE-2025-4123", "product": "Grafana"}}}])[0]
+        self.assertEqual(got["confirm"], "태그 변경 요청")
+        self.assertIn("태그 변경", got["title"])
+        self.assertIn("secdash/grafana", got["title"])
+        first = got["lines"][0]["text"]
+        self.assertIn("secdash/grafana 태그를 11.6.0에서 11.6.1-security-01 기준으로 바꾸고 다시 띄웁니다.", first)
+        self.assertIn("실제 태그는 레지스트리에서 고릅니다(보안판 번호는 확인하지 않음).", first)
+        self.assertIn("데이터 백업 없이 진행합니다.", first)
+        notes = [x["text"] for x in got["lines"][1:]]
+        self.assertTrue(any("다시 띄우기 전에 실패하면 파일만 되돌리고 다시 띄운 뒤 실패하면 파일을 되돌린 다음 컨테이너를 이전 이미지로 되돌립니다. 파일을 되돌리지 못하면 컨테이너는 그대로 두고 백업 위치를 알립니다" in t for t in notes), notes)
+        self.assertTrue(any("시간 초과로 상태를 확인하지 못했거나" in t and "백업 위치만 알립니다" in t for t in notes), notes)
+        self.assertTrue(any("되돌린 옛 버전이 그 데이터를 읽지 못할 수 있습니다" in t for t in notes), notes)
+        self.assertFalse(any("문제가 있으면 자동으로 되돌립니다" in t for t in notes), notes)
+
+    def test_retag_button_is_disabled_when_the_container_status_is_not_updatable(self):
+        label = "태그를 11.6.1-security-01 이상 보안판으로 바꾸고 갱신"
+        for status, title in (("pinned", "digest 고정"), ("error", "태그를 바꿀 수 없습니다")):
+            d = self.run_cases([{"kind": "probe", "state": self.retag_state(status=status)}])[0]["devs"][0]
+            b = {x["text"]: x for x in d["vulnButtons"]}[label]
+            self.assertTrue(b["disabled"], status)
+            self.assertEqual(b["title"], title, status)
+
+    def test_retag_button_uses_the_right_ro_particle(self):
+        # 마지막 숫자 0 3 6은 으로 1 2 4 5 7 8 9는 로를 쓴다.
+        for fix, particle in (("11.6.30", "으로"), ("11.6.3", "으로"), ("11.6.6", "으로"), ("11.6.1", "로"), ("11.6.7", "로"),
+                              ("11.6.8", "로"), ("11.6.2", "로"), ("11.6.9", "로"), ("11.6.x", "로")):
+            d = self.hub1(self.retag_verdict(fix=fix))
+            self.assertEqual([b["text"] for b in d["vulnButtons"]][0], "태그를 %s%s 바꾸고 갱신" % (fix, particle), fix)
+        # 태그 변경을 허용하지 않는 안내 문장에도 같은 규칙을 쓴다.
+        for fix, particle in (("11.6.30", "으로"), ("11.6.1", "로")):
+            text = self.flat(self.hub1(self.cverdict("vulnerable", version="11.6.0", fix=fix, retag=False))["text"])
+            self.assertIn("image 태그를 %s%s 바꾼 뒤 이미지 갱신을 누르세요." % (fix, particle), text)
+        # 수정 버전을 모를 때의 문장은 받침이 있는 수정판으로 끝나 으로를 쓴다.
+        text = self.flat(self.hub1(self.cverdict("vulnerable", version="11.6.0", retag=False))["text"])
+        self.assertIn("같은 갈래의 수정판으로 바꾼 뒤", text)
+
+    def test_eu_ro_helper_covers_hangul_digits_and_latin(self):
+        cases = [("가", "로"), ("달", "로"), ("강", "으로"), ("집", "으로"), ("v1", "로"), ("v30", "으로"), ("abc", "로"), ("", "로")]
+        got = self.run_cases([{"kind": "euro", "word": w} for w, _ in cases])
+        self.assertEqual(got, [p for _, p in cases])
+
+    def test_retag_job_shows_project_and_service_with_its_steps(self):
+        job = {"id": "j1", "action": "image_retag", "target": "hub1", "project": "secdash", "service": "grafana", "cve": "CVE-2025-4123",
+               "status": "running", "steps": [{"id": "pull", "label": "새 이미지 받기", "state": "active"}]}
+        got = self.run_cases([{"kind": "jobtext", "state": self.retag_state(), "job": job},
+                              {"kind": "jobtext", "state": page_state(), "job": dict(job, project="x", service="y")},
+                              {"kind": "jobtext", "state": page_state(), "job": {"action": "vuln_ack", "target": "hub1", "cve": "CVE-2025-4123"}}])
+        self.assertEqual(got[0], "태그 변경 secdash-grafana-1")
+        self.assertEqual(got[1], "태그 변경 x/y")
+        self.assertEqual(got[2], "조치함 표시 CVE-2025-4123")
+
+    def test_retag_values_from_outside_stay_text_nodes(self):
+        v = self.retag_verdict(fix="<img src=x onerror=alert(1)>", project="<b>p</b>", service="<i>s</i>")
+        d = self.hub1(v)
+        self.assertNotIn("img", d["tags"])
+        self.assertIn("<b>p</b> 프로젝트 compose 파일의 <i>s</i> 서비스 태그를", self.flat(d["text"]))
+        self.assertIn("<img src=x onerror=alert(1)>", [b["text"] for b in d["vulnButtons"]][0])
 
     def latest_state(self, **over):
         v = self.cverdict("unknown", version="latest", pinned=False, reason="태그가 버전이 아님", patched_by=None)

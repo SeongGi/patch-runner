@@ -1012,9 +1012,60 @@ class ContainerVerdictTest(unittest.TestCase):
             "patched_by": "above_max", "security_tag": False,
             "containers": [{"name": "secdash-grafana-1", "project": "secdash", "service": "grafana",
                             "image": "grafana/grafana-oss:13.0.2", "version": "13.0.2", "state": "patched", "pinned": True,
-                            "fix": None, "reason": "NVD 영향 최대 버전 12.0.0보다 높음 (컨테이너 기준)", "affected_max": "12.0.0",
+                            "fix": None, "retag": False, "reason": "NVD 영향 최대 버전 12.0.0보다 높음 (컨테이너 기준)", "affected_max": "12.0.0",
                             "patched_by": "above_max", "security_tag": False}]})
         self.assertEqual(len(self.urls), 1)
+
+    def test_fix_base_tag_for_cve_2025_4123(self):
+        """수정 기준 태그: 범위의 versionEndExcluding(e)과 e-security-01, 개별 버전의 v-security-01을 오름차순으로 다시 판정한다."""
+        cases = {"11.6.0": "11.6.1-security-01", "11.6.0-ubuntu": "11.6.1-security-01-ubuntu", "v11.6.0": "v11.6.1-security-01",
+                 "11.6.1": "11.6.1-security-01", "12.0.0": "12.0.0-security-01", "11.6.0-alpine": "11.6.1-security-01-alpine",
+                 "10.4.17": "10.4.18-security-01", "11.5.3": "11.5.4-security-01", "11.2.8": "11.2.9-security-01",
+                 "11.1.5": None, "13.0.2": None, "11.6.1-security-01": None, "latest": None, "11.6": None, "11.6.0-beta": None}
+        for tag, want in cases.items():
+            self.assertEqual(patchd.fix_base_tag(tag, grafana_matches(), "grafana:grafana"), want, tag)
+
+    def test_fix_base_tag_other_branch_only_is_none(self):
+        wide = [cpe_range({"versionStartIncluding": "11.0.0", "versionEndExcluding": "12.1.0"})]
+        self.assertEqual(patchd.judge_cpe("11.6.0", wide, "grafana:grafana")[0], "vulnerable")
+        self.assertIsNone(patchd.fix_base_tag("11.6.0", wide, "grafana:grafana"))
+
+    def test_fix_base_tag_plain_fix_when_range_end_is_patched(self):
+        matches = [cpe_range({"versionEndExcluding": "5.2.1"}, "x:y")]
+        self.assertEqual(patchd.fix_base_tag("5.2.0", matches, "x:y"), "5.2.1")
+
+    def test_fix_and_retag_in_container_rows(self):
+        node = "hub1"
+        with mock.patch.dict(patchd.SETTINGS, {"local_node": node}):
+            row = self.apply(self.images(self.container("grafana/grafana-oss:11.6.0")))[node]["containers"][0]
+            self.assertEqual((row["state"], row["pinned"], row["fix"], row["retag"]), ("vulnerable", True, "11.6.1-security-01", True))
+            ubuntu = self.apply(self.images(self.container("grafana/grafana:11.6.0-ubuntu")))[node]["containers"][0]
+            self.assertEqual((ubuntu["fix"], ubuntu["retag"]), ("11.6.1-security-01-ubuntu", True))
+            patched = self.apply(self.images(self.container("grafana/grafana-oss:13.0.2")))[node]["containers"][0]
+            self.assertEqual((patched["fix"], patched["retag"]), (None, False))
+            unknown = self.apply(self.images(self.container("grafana/grafana-oss:11.1.5")))[node]["containers"][0]
+            self.assertEqual((unknown["fix"], unknown["retag"]), (None, False))
+            moving = self.apply(self.images(self.container("grafana/grafana-oss:latest")))[node]["containers"][0]
+            self.assertEqual((moving["fix"], moving["retag"]), (None, False))
+            digest = self.apply(self.images(self.container("grafana/grafana-oss:11.6.0@sha256:" + "a" * 64)))[node]["containers"][0]
+            self.assertEqual((digest["fix"], digest["retag"]), (None, False))
+
+    def test_retag_needs_local_node_status_and_names(self):
+        def row(local, **over):
+            c = self.container("grafana/grafana-oss:11.6.0")
+            c.update(over)
+            with mock.patch.dict(patchd.SETTINGS, {"local_node": local}):
+                return self.apply(self.images(c))["hub1"]["containers"][0]
+        self.assertTrue(row("hub1")["retag"])
+        for local in (None, "other"):
+            r = row(local)
+            self.assertEqual((r["fix"], r["retag"]), ("11.6.1-security-01", False))  # 다른 장비는 안내만 한다.
+        for ok in patchd.IMAGE_OK:
+            self.assertTrue(row("hub1", status=ok)["retag"], ok)
+        for bad in ("local_build", "no_compose", "portainer_stack", "pinned"):
+            self.assertFalse(row("hub1", status=bad)["retag"], bad)
+        self.assertFalse(row("hub1", project="")["retag"])
+        self.assertFalse(row("hub1", service="")["retag"])
 
     def test_branch_fix_puts_basis_in_node_fixed(self):
         v = self.apply(self.images(self.container("grafana/grafana-oss:11.6.1-security-01")))["hub1"]
