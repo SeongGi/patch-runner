@@ -153,7 +153,9 @@ DEFAULT_SETTINGS = {
     "telegram_env": None,
     "health_units": [],
     "health_nft_table": None,
+    "stop_protect": None,  # null이면 컨테이너 중지 기능이 꺼진다. 목록(빈 목록 포함)을 적어야 켜지고 목록의 project는 중지하지 않는다.
 }
+STOP_PROTECT_MAX = 50
 SETTINGS: dict = copy.deepcopy(DEFAULT_SETTINGS)
 
 
@@ -229,6 +231,12 @@ def load_settings(path: Path | None = None) -> dict:
         if table is not None and (not isinstance(table, str) or not HEALTH_NFT_RE.fullmatch(table)):
             raise SettingsError("health_nft_table은 null이거나 영문, 숫자, 밑줄 1자에서 32자여야 합니다")
         out["health_nft_table"] = table
+    if "stop_protect" in raw:
+        sp = raw["stop_protect"]
+        if sp is not None and (not isinstance(sp, list) or len(sp) > STOP_PROTECT_MAX
+                               or any(not isinstance(p, str) or not NAME_RE.fullmatch(p) for p in sp)):
+            raise SettingsError("stop_protect는 null이거나 compose project 이름 목록(최대 %d개)이어야 합니다" % STOP_PROTECT_MAX)
+        out["stop_protect"] = None if sp is None else list(sp)
     if "caution" in raw:
         caution = raw["caution"]
         if not isinstance(caution, dict):
@@ -773,10 +781,10 @@ def _is_newer(entry, started) -> bool:
 
 
 def merge_node(state_dir: Path, filename: str, node_id: str, entry: dict | None, now=time.time,
-               started: float | None = None) -> None:
+               started: float | None = None) -> bool:
     """상태 파일의 nodes에서 노드 하나만 바꾼다. entry가 None이면 그 노드를 지운다.
 
-    파일에 있는 그 노드가 이번 조회가 시작된 뒤에 쓰인 값이면 덮어쓰지 않는다.
+    파일에 있는 그 노드가 이번 조회가 시작된 뒤에 쓰인 값이면 덮어쓰지 않는다. 값을 반영했는지 돌려준다.
     """
     with state_lock(state_dir):
         data = read_json(state_dir / filename)
@@ -784,25 +792,28 @@ def merge_node(state_dir: Path, filename: str, node_id: str, entry: dict | None,
         if entry is None:
             nodes.pop(node_id, None)
         elif started is not None and _is_newer(nodes.get(node_id), started):
-            return
+            return False
         else:
             nodes[node_id] = entry
         out = dict(data)
         out["nodes"] = nodes
         out.setdefault("generated_at", int(now()))
         write_atomic(state_dir / filename, out)
+    return True
 
 
-def merge_nodes(state_dir: Path, filename: str, fresh: dict, started: float, now=time.time) -> None:
-    """이번에 조회한 노드 전체를 잠금 안에서 합친다. 더 늦게 쓰인 노드 값은 그대로 둔다."""
+def merge_nodes(state_dir: Path, filename: str, fresh: dict, started: float, now=time.time) -> set:
+    """이번에 조회한 노드 전체를 잠금 안에서 합친다. 더 늦게 쓰인 노드 값은 그대로 두고 값을 반영한 노드 id 집합을 돌려준다."""
     with state_lock(state_dir):
         data = read_json(state_dir / filename)
         old = data.get("nodes") if isinstance(data.get("nodes"), dict) else {}
-        nodes = {nid: (old[nid] if _is_newer(old.get(nid), started) else entry) for nid, entry in fresh.items()}
+        applied = {nid for nid in fresh if not _is_newer(old.get(nid), started)}
+        nodes = {nid: (entry if nid in applied else old[nid]) for nid, entry in fresh.items()}
         out = dict(data)
         out["nodes"] = nodes
         out["generated_at"] = int(now())  # 수집기가 읽는 최상위 키다.
         write_atomic(state_dir / filename, out)
+    return applied
 
 
 def rescan_node(state_dir: Path, node: dict, runner=run_remote, alias_of=admin_alias, now=time.time) -> dict:
@@ -1498,6 +1509,14 @@ def split_image(image: str) -> tuple:
     return name, tag, bool(sep)
 
 
+# 다른 갈래 태그 변경에서 뺄 데이터베이스 이미지 이름이다. 이미지 저장소 경로의 마지막 조각에 부분 문자열로 들어 있으면 뺀다.
+# 화면 patch.py의 OFFICIAL_DB는 공식 이미지 안내에 쓰여 쓰임이 다르므로 이 목록과 맞추지 않는다.
+# 데이터를 제자리에서 바꾸는 저장소류(검색, 시계열, 분산 저장소, 객체 저장소)도 같이 뺀다.
+DB_IMAGE_WORDS = ("postgres", "mysql", "mariadb", "redis", "mongo", "valkey", "timescale", "percona", "postgis",
+                  "elasticsearch", "opensearch", "influxdb", "clickhouse", "cassandra", "couchdb", "neo4j",
+                  "cockroach", "etcd", "minio", "rabbitmq", "kafka", "zookeeper", "solr", "memcached")
+
+
 def _probes_of(hits: list) -> list:
     """맞은 software 항목 가운데 images와 cpe가 모두 있는 것을 probes 모양으로 만든다."""
     out: list = []
@@ -1554,10 +1573,19 @@ def container_node_verdicts(it: dict, client: NvdClient, images: dict, software:
             fix_tv = tag_version(fix) if fix else None
             retag = bool(fix_tv and tv and fix_tv[0][:2] == tv[0][:2] and n == SETTINGS["local_node"]
                          and c.get("status") in IMAGE_OK and c.get("project") and c.get("service"))
+            # 수정판이 없고 다른 갈래의 다음 수정 버전만 있을 때 쓰는 태그 변경이다. 데이터베이스 이미지는 데이터 구조가 바뀔 수 있어 뺀다.
+            retag_next = bool(fix is None and isinstance(fix_next, str) and fix_scope in ("minor", "major")
+                              and n == SETTINGS["local_node"] and c.get("status") in IMAGE_OK
+                              and c.get("project") and c.get("service")
+                              and not any(w in name.rsplit("/", 1)[-1] for w in DB_IMAGE_WORDS))
+            # 중지는 설정이 켜져 있고(null이 아님) project가 보호 목록에 없고 caution 대상이 아닐 때만 보인다.
+            stop_protect = SETTINGS["stop_protect"]
+            stoppable = bool(state == "vulnerable" and n == SETTINGS["local_node"] and c.get("project") and c.get("service")
+                             and stop_protect is not None and c.get("project") not in stop_protect and not c.get("caution"))
             rows.append({"name": str(c.get("name", "")), "project": str(c.get("project", "")),
                          "service": str(c.get("service", "")), "image": c["image"], "version": version_text,
                          "state": state, "pinned": pinned,
-                         "fix": fix, "retag": retag, "fix_next": fix_next, "fix_scope": fix_scope, "fix_note": fix_note,
+                         "fix": fix, "retag": retag, "retag_next": retag_next, "stoppable": stoppable, "fix_next": fix_next, "fix_scope": fix_scope, "fix_note": fix_note,
                          "reason": reason, "affected_max": amax, "patched_by": info["patched_by"],
                          "security_tag": info["security_tag"], "product": probe["software"],
                          "fix_base": info["fix_base"]})
@@ -1792,12 +1820,143 @@ def send_telegram(text: str, creds: tuple, timeout: int = TG_TIMEOUT, buttons: l
         raise RuntimeError("텔레그램이 ok가 아닌 응답을 보냈습니다")
 
 
-def build_alerts(patch: dict, kev: dict, now: float, stale_hours: int = 36, acks: dict | None = None) -> list:
+# ---- 컨테이너 중지 기록(container-stops.json)
+# 화면에서 취약한 컨테이너를 멈추면 patchd만 이 파일에 쓴다. 쓰고 고치는 일은 모두 state_lock 안에서 한다.
+
+STOPS_FILE = "container-stops.json"
+STOP_ID_RE = re.compile(r"[0-9a-f]{64}")
+STOP_RESTART_RE = re.compile(r"[a-z-]{0,20}")
+STOP_JOB_RE = re.compile(r"[0-9a-f]{12}")  # 작업 번호(16진수 12자리, REQUEST_RE와 같음)다. 화면 서버와 화면의 검사와 같다.
+STOP_CVES_MAX = 20
+
+
+def stop_key(node: str, project: str, service: str) -> str:
+    return "%s|%s|%s" % (node, project, service)
+
+
+def stop_record_ok(key, rec) -> bool:
+    """기록 하나가 약속한 형식인지 본다. 어긋나는 기록은 읽는 쪽이 버린다(화면 서버도 같은 검사를 한다)."""
+    if not isinstance(key, str) or not isinstance(rec, dict):
+        return False
+    parts = key.split("|")
+    if len(parts) != 3 or not NODE_ID_RE.fullmatch(parts[0]) or not NAME_RE.fullmatch(parts[1]) or not NAME_RE.fullmatch(parts[2]):
+        return False
+    cves = rec.get("cves")
+    at = rec.get("at")
+    checks = (
+        isinstance(rec.get("name"), str) and CONTAINER_RE.fullmatch(rec["name"]),
+        isinstance(rec.get("image"), str) and IMAGE_RE.fullmatch(rec["image"]),
+        isinstance(rec.get("id"), str) and STOP_ID_RE.fullmatch(rec["id"]),
+        isinstance(cves, list) and 1 <= len(cves) <= STOP_CVES_MAX
+        and all(isinstance(c, str) and CVE_RE.fullmatch(c) for c in cves),
+        isinstance(at, int) and not isinstance(at, bool),
+        isinstance(rec.get("restart"), str) and STOP_RESTART_RE.fullmatch(rec["restart"]),
+        isinstance(rec.get("job"), str) and STOP_JOB_RE.fullmatch(rec["job"]),
+        "pending" not in rec or rec["pending"] is True,
+    )
+    return all(checks)
+
+
+def load_stops(state_dir: Path) -> dict:
+    """container-stops.json에서 검사를 통과한 기록만 돌려준다. 파일이 없거나 깨졌으면 빈 객체다."""
+    raw = read_json(state_dir / STOPS_FILE).get("stops")
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items() if stop_record_ok(k, v)}
+
+
+def save_stops(state_dir: Path, stops: dict) -> None:
+    """state_lock 안에서만 부른다."""
+    write_atomic(state_dir / STOPS_FILE, {"stops": stops})
+
+
+def reconcile_stops(state_dir: Path, node: str, scan_started_at: float, running_keys, now=time.time) -> list:
+    """컨테이너 조회 결과에 맞춰 그 장비의 중지 기록을 정리한다. 지우거나 확정한 기록마다 한 줄을 출력하고 그 줄 목록을 돌려준다.
+
+    조회가 이번에 images.json에 반영된 관리 호스트의 scan_ok 결과로만 부른다. running_keys는 그 결과의 (project, service) 집합이다.
+    조회가 시작된 뒤에 쓴 기록(at이 조회 시작 이후)은 조회가 보지 못했을 수 있어 건드리지 않는다.
+    확정 기록은 서비스가 실행 중이면 지운다. pending 기록은 그 작업이 끝났을 때만 보고 실행 중이면 지우고 아니면 확정한다.
+    state_lock은 다시 들어갈 수 없으므로 이 함수는 잠금을 쥔 채 부르지 않는다.
+    """
+    lines: list = []
+    # at은 int(시각)이라 조회 시작 시각의 소수 부분은 버려 같은 초에 쓴 기록을 조회 뒤의 기록으로 본다.
+    started = int(scan_started_at)
+    with state_lock(state_dir):
+        stops = load_stops(state_dir)
+        active = {j.get("id") for j in load_jobs(state_dir) if j.get("status") in ("queued", "running")}
+        t = int(now())
+        changed = False
+        for key, rec in list(stops.items()):
+            n, project, service = key.split("|")
+            if n != node or rec["at"] >= started:
+                continue
+            running = (project, service) in running_keys
+            if rec.get("pending"):
+                if rec["job"] in active:
+                    continue
+                if running:
+                    del stops[key]
+                    lines.append("%s %s/%s: 다시 떠서 중지 기록을 지웠습니다(중지가 끝나기 전에 작업이 멈춘 기록)" % (node, project, service))
+                else:
+                    rec.pop("pending")
+                    rec["at"] = t
+                    lines.append("%s %s/%s: 멈춘 것을 확인해 중지 기록을 확정했습니다" % (node, project, service))
+                changed = True
+            elif running:
+                del stops[key]
+                lines.append("%s %s/%s: 다시 떠서 중지 기록을 지웠습니다" % (node, project, service))
+                changed = True
+        if changed:
+            save_stops(state_dir, stops)
+    for line in lines:
+        print("[stops] " + line, flush=True)
+    return lines
+
+
+def reconcile_images_entry(state_dir: Path, node_id: str, entry, scan_started_at: float, now=time.time) -> list:
+    """반영된 images.json 노드 값으로 중지 기록을 맞춘다. 관리 호스트이고 scan_ok인 값에만 하고 실패해도 조회 결과에는 영향이 없다."""
+    if node_id != SETTINGS["local_node"] or not isinstance(entry, dict) or entry.get("scan_ok") is not True:
+        return []
+    keys = {(c["project"], c["service"]) for c in entry.get("containers") or []
+            if isinstance(c, dict) and c.get("project") and c.get("service")}
+    try:
+        return reconcile_stops(state_dir, node_id, scan_started_at, keys, now)
+    except Exception as exc:
+        print("[stops] 중지 기록을 맞추지 못했습니다. %s" % safe_error(exc), file=sys.stderr, flush=True)
+        return []
+
+
+def stop_mitigated(node: str, cve: str, item, stops) -> bool:
+    """중지로 완화한 장비인지 판단한다. stops는 container-stops.json의 stops 객체이고 item은 kev 항목이다.
+
+    참인 조건은 둘이다. 첫째 그 장비의 확정(pending이 아닌) 기록 가운데 cves에 이 CVE가 든 것이 있다.
+    둘째 그 장비의 판정이 없거나 컨테이너 판정이고 판정과 모든 행이 patched다.
+    화면 patch.html의 stopMitigated가 같은 규칙을 쓰며 docs/패치실행/homepage/stop-mitigated-cases.json이 두 쪽의 기대값을 맞춘다.
+    """
+    if not isinstance(stops, dict) or not isinstance(item, dict):
+        return False
+    prefix = node + "|"
+    if not any(k.startswith(prefix) and stop_record_ok(k, r) and "pending" not in r and cve in r["cves"]
+               for k, r in stops.items() if isinstance(k, str)):
+        return False
+    verdicts = item.get("verdicts")
+    v = verdicts.get(node) if isinstance(verdicts, dict) else None
+    if not isinstance(v, dict):
+        return True
+    rows = v.get("containers")
+    return (v.get("source") == "container" and v.get("state") == "patched" and isinstance(rows, list)
+            and all(isinstance(r, dict) and r.get("state") == "patched" for r in rows))
+
+
+def build_alerts(patch: dict, kev: dict, now: float, stale_hours: int = 36, acks: dict | None = None,
+                 stops: dict | None = None) -> list:
     """알릴 일을 (키, 문장) 목록으로 만든다. 키가 같으면 같은 일로 본다.
 
-    acks는 vuln-acks.json의 acks다. KEV 항목의 장비가 모두 조치함이거나 버전 판정이 patched이면 그 항목은 알리지 않는다.
+    acks는 vuln-acks.json의 acks다. KEV 항목의 장비가 모두 조치함이거나 버전 판정이 patched이거나 중지로 완화됐으면(stop_mitigated)
+    그 항목은 알리지 않는다. stops는 container-stops.json의 stops다.
     """
     acks = acks or {}
+    stops = stops or {}
     alerts: list = []
     generated = patch.get("generated_at") or 0
     if generated and now - generated > stale_hours * 3600:
@@ -1815,6 +1974,7 @@ def build_alerts(patch: dict, kev: dict, now: float, stale_hours: int = 36, acks
             verdicts = it.get("verdicts") if isinstance(it.get("verdicts"), dict) else {}
             if nodes and all("%s|%s" % (n, it["cve"]) in acks
                              or (isinstance(verdicts.get(n), dict) and verdicts[n].get("state") == "patched")
+                             or stop_mitigated(n, it["cve"], it, stops)
                              for n in nodes):
                 continue
             alerts.append(("kev:" + it["cve"], "우리 제품 해당 취약점(CISA KEV) %s: %s %s" % (
@@ -1832,7 +1992,7 @@ def cmd_notify(state_dir: Path = STATE_DIR, dry_run: bool = False, now=time.time
     t = now()
     patch = read("patch.json")
     acks = read("vuln-acks.json").get("acks")
-    alerts = build_alerts(patch, read("kev.json"), t, acks=acks if isinstance(acks, dict) else {})
+    alerts = build_alerts(patch, read("kev.json"), t, acks=acks if isinstance(acks, dict) else {}, stops=load_stops(state_dir))
     sent = read("notified.json").get("sent") or {}
     # 사라진 일은 기록에서 빼서 다시 생기면 새로 알린다.
     sent = {k: v for k, v in sent.items() if k in {a[0] for a in alerts}}
@@ -2555,7 +2715,9 @@ def cmd_images(state_dir: Path = STATE_DIR, assets: dict | None = None, images_r
         print("[images] %s: scan_ok=%s 컨테이너 %d개 %s (%.1f초)%s" % (
             node_id, pub["scan_ok"], len(pub["containers"]), counts or "", time.time() - started,
             " 오류: " + pub["error"] if pub["error"] else ""), flush=True)
-    merge_nodes(state_dir, "images.json", nodes, t0, now)
+    applied = merge_nodes(state_dir, "images.json", nodes, t0, now)
+    for node_id in sorted(applied):  # 이번 조회가 반영된 관리 호스트만 중지 기록을 맞춘다.
+        reconcile_images_entry(state_dir, node_id, nodes[node_id], t0, now)
     try:  # 컨테이너 이미지 버전이 바뀌었을 수 있어 KEV 판정을 다시 계산한다. 실패해도 조회 결과에는 영향이 없다.
         refresh_verdicts(state_dir, assets.get("software") or [], nvd, now, sleep)
     except Exception as exc:
@@ -2574,7 +2736,8 @@ def rescan_images_node(state_dir: Path, node_id: str, assets: dict, images_runne
     pub, _ = scan_images_node(node_id, alias, images_runner, make_lookup(http))
     if pub is not None:
         pub["scanned_at"] = int(now())
-    merge_node(state_dir, "images.json", node_id, pub, now, started=t0)
+    if merge_node(state_dir, "images.json", node_id, pub, now, started=t0):
+        reconcile_images_entry(state_dir, node_id, pub, t0, now)
     return pub
 
 
@@ -2769,8 +2932,12 @@ def cmd_packages(state_dir: Path = STATE_DIR, runner=run_packages_cmd, platform:
 
 REQ_DIR = "web-requests"
 VULN_ACTIONS = ("vuln_ack", "vuln_unack")
-ACTIONS = ("rescan", "os_security", "os_all", "reboot", "image_update", "image_retag") + VULN_ACTIONS
+STOP_ACTIONS = ("container_stop", "container_start")
+ACTIONS = ("rescan", "os_security", "os_all", "reboot", "image_update", "image_retag") + STOP_ACTIONS + VULN_ACTIONS
 OS_ACTIONS = ("os_security", "os_all", "reboot")
+# 같은 서비스에는 이 동작 가운데 하나만 대기하거나 실행할 수 있다(화면 서버도 같은 규칙으로 막는다).
+SERVICE_ACTIONS = ("container_stop", "container_start", "image_retag", "image_update")
+DOCKER_ACTIONS = ("image_update", "image_retag") + STOP_ACTIONS  # 관리 호스트의 Docker가 떠 있어야 하는 동작이다.
 REQUEST_MAX_BYTES = 4096
 REQUEST_MAX_PER_RUN = 20
 JOB_TTL = 3600
@@ -2812,7 +2979,8 @@ REASONS = {
 }
 LABELS = {
     "rescan": "전체 다시 조회", "os_security": "보안 업데이트 적용", "os_all": "전체 업데이트 적용",
-    "reboot": "재부팅", "image_update": "컨테이너 이미지 갱신", "image_retag": "컨테이너 태그 변경", "vuln_ack": "조치함 표시", "vuln_unack": "조치함 취소",
+    "reboot": "재부팅", "image_update": "컨테이너 이미지 갱신", "image_retag": "컨테이너 태그 변경",
+    "container_stop": "컨테이너 중지", "container_start": "컨테이너 다시 시작", "vuln_ack": "조치함 표시", "vuln_unack": "조치함 취소",
 }
 STATUS_WORDS = {"done": "완료", "warning": "주의", "failed": "실패", "rejected": "거절", "interrupted": "중단"}
 
@@ -2834,6 +3002,8 @@ STEPS = {
     "image_retag": [("prepare", "사전 확인"), ("pull", "새 이미지 받기"), ("backup", "롤백 태그"),
                     ("edit", "compose 태그 변경"), ("up", "다시 띄우기"), ("verify", "상태와 도메인 확인"),
                     ("rollback", "되돌리기"), ("rescan", "다시 조회")],
+    "container_stop": [("prepare", "사전 확인"), ("stop", "컨테이너 중지"), ("verify", "상태 확인"), ("rescan", "다시 조회")],
+    "container_start": [("prepare", "사전 확인"), ("start", "컨테이너 시작"), ("verify", "상태 확인"), ("rescan", "다시 조회")],
     "rescan": [("scan", "서버 조회"), ("images", "컨테이너 조회"), ("packages", "설치 패키지 조회")],
 }
 PROGRESS_INTERVAL = 5
@@ -3120,7 +3290,7 @@ def make_job(rid: str, fields: dict, status: str, t: float, result: str, new_id)
         "id": new_id(), "request_id": rid, "action": fields.get("action", ""), "target": fields.get("target", ""),
         "project": fields.get("project", ""), "service": fields.get("service", ""), "email": fields.get("email", ""),
         "requested": fields.get("requested"), "status": status, "created": int(t), "started": None, "finished": None, "result": result, "log": [],
-        "cve": fields.get("cve", ""), "steps": [], "step_detail": None, "progress": None, "heartbeat": None,
+        "cve": fields.get("cve", ""), "mode": fields.get("mode", ""), "steps": [], "step_detail": None, "progress": None, "heartbeat": None,
         "backup": "", "edited": False,
     }
 
@@ -3154,10 +3324,12 @@ def read_request_file(path: str) -> tuple:
 
 
 def validate_request(data: dict, stem: str, t: float, patch_ids: set, image_ids: set,
-                     kev_index: dict | None = None) -> tuple:
+                     kev_index: dict | None = None, stops: dict | None = None) -> tuple:
     """(job에 쓸 값, 거절 사유 키)를 돌려준다. 값은 검증을 거친 것만 담는다.
 
     kev_index는 kev.json의 CVE별 장비 집합이다. 조치함 요청은 CVE가 거기 있고 대상이 그 장비 가운데 하나여야 한다.
+    stops는 load_stops가 돌려준 중지 기록이다. 다시 시작 요청은 kev.json이 아니라 이 기록으로 받는다.
+    kev.json은 최근 30일 KEV만 담아 CVE가 빠져도 이미 멈춘 컨테이너는 되살릴 수 있어야 하기 때문이다.
     """
     rid = data.get("id")
     if not isinstance(rid, str) or not REQUEST_RE.match(rid) or rid != stem:
@@ -3172,7 +3344,11 @@ def validate_request(data: dict, stem: str, t: float, patch_ids: set, image_ids:
         return None, "format"
     # 파일의 created는 기록용이다. 만료는 patchd가 처음 본 시각(job의 created)으로만 판단한다.
     fields = {"id": rid, "action": action, "target": target, "project": "", "service": "", "email": "",
-              "requested": int(created), "cve": ""}
+              "requested": int(created), "cve": "", "mode": ""}
+    if "mode" in data:  # 선택 키다. image_retag만 받고 값은 "next"뿐이다.
+        if action != "image_retag" or data["mode"] != "next":
+            return None, "format"
+        fields["mode"] = "next"
     if action == "rescan":
         if target != "all":
             return None, "target"
@@ -3186,16 +3362,22 @@ def validate_request(data: dict, stem: str, t: float, patch_ids: set, image_ids:
         if target not in (kev_index or {}).get(cve, ()):
             return None, "target"
         fields["cve"] = cve
-    elif action == "image_retag":
+    elif action == "image_retag" or action in STOP_ACTIONS:
         cve = data.get("cve")
         if not (isinstance(cve, str) and CVE_RE.match(cve)):
             return None, "format"
-        if target != SETTINGS["local_node"] or target not in image_ids or target not in (kev_index or {}).get(cve, ()):
+        if target != SETTINGS["local_node"] or target not in image_ids:
+            return None, "target"
+        if action != "container_start" and target not in (kev_index or {}).get(cve, ()):
             return None, "target"
         project, service = data.get("project"), data.get("service")
         if not (isinstance(project, str) and isinstance(service, str)
                 and NAME_RE.match(project) and NAME_RE.match(service)):
             return None, "format"
+        if action == "container_start":
+            rec = (stops or {}).get(stop_key(target, project, service))
+            if not isinstance(rec, dict) or rec.get("pending") or cve not in rec.get("cves", ()):
+                return None, "target"
         fields["project"], fields["service"], fields["cve"] = project, service, cve
     else:
         if target not in image_ids:
@@ -3242,8 +3424,10 @@ def ingest_requests(state_dir: Path, assets: dict, t: float, new_id=lambda: secr
         for it in items if isinstance(items, list) else []:
             if isinstance(it, dict) and isinstance(it.get("cve"), str):
                 kev_index[it["cve"]] = {n for n in it.get("nodes") or [] if isinstance(n, str)}
+        stops = load_stops(state_dir)
         acks = None
         batch: set = set()
+        batch_services: set = set()  # 이번에 받은 서비스 단위 동작의 (대상, project, service)다.
         for e in entries:
             stem = e.name[:-5]
             rid = stem if REQUEST_RE.match(stem) else ""
@@ -3260,19 +3444,26 @@ def ingest_requests(state_dir: Path, assets: dict, t: float, new_id=lambda: secr
                 continue
             fields: dict = {}
             if not reason:
-                fields, reason = validate_request(data, stem, t, patch_ids, image_ids, kev_index)
+                fields, reason = validate_request(data, stem, t, patch_ids, image_ids, kev_index, stops)
             if reason:
                 jobs.insert(0, make_job(rid, {}, "rejected", t, REASONS[reason], new_id))
                 lines.append("요청 %s 거절: %s" % (rid or "-", REASONS[reason]))
                 continue
             key = (fields["action"], fields["target"], fields["project"], fields["service"], fields["cve"])
-            if rid in seen or key in batch or any(j.get("status") in ("queued", "running") and (
-                    j.get("action"), j.get("target"), j.get("project"), j.get("service"), j.get("cve", "")) == key
+            svc = (fields["target"], fields["project"], fields["service"])
+            svc_busy = fields["action"] in SERVICE_ACTIONS and (svc in batch_services or any(
+                j.get("status") in ("queued", "running") and j.get("action") in SERVICE_ACTIONS and (
+                    j.get("target"), j.get("project"), j.get("service")) == svc for j in jobs))
+            if rid in seen or key in batch or svc_busy or any(
+                    j.get("status") in ("queued", "running") and (
+                        j.get("action"), j.get("target"), j.get("project"), j.get("service"), j.get("cve", "")) == key
                     for j in jobs):
                 lines.append("요청 %s 같은 요청이 이미 있어 버렸습니다" % rid)
                 continue
             seen.add(rid)
             batch.add(key)
+            if fields["action"] in SERVICE_ACTIONS:
+                batch_services.add(svc)
             if fields["action"] in VULN_ACTIONS:
                 # 원격 명령이 없는 동작이라 큐를 거치지 않고 상태 잠금 안에서 바로 처리한다.
                 if acks is None:
@@ -3962,6 +4153,9 @@ def _tag_rank(tag: str) -> tuple | None:
     return tv[0], int(m.group(1)) if m else 0
 
 
+NEXT_ROLLBACK_WARN = ". 새 버전이 데이터를 바꿨으면 옛 버전이 정상 동작하지 않을 수 있습니다. 로그를 확인하세요"
+
+
 def act_image_retag(env: Env, state_dir: Path, assets: dict, job: dict, note) -> tuple:
     """KEV로 vulnerable 판정된 버전 고정 컨테이너의 compose 이미지 태그를 한 줄 고치고 다시 띄운다(설계 B3, B7, B8).
 
@@ -3969,6 +4163,10 @@ def act_image_retag(env: Env, state_dir: Path, assets: dict, job: dict, note) ->
     CLI 이미지 컨테이너에서 sha 확인과 함께 쓴다. 원본은 RETAG_BACKUP_DIR에 남긴다.
     """
     node_id, project, service, cve = job["target"], job["project"], job["service"], job.get("cve") or ""
+    mode = job.get("mode") or ""
+    nxt = mode == "next"  # next는 수정판이 없을 때 NVD 기준 다음 수정 버전(다른 갈래)으로 바꾸는 모드다. mode가 없으면 fix만 쓴다.
+    if mode not in ("", "next"):
+        return "failed", "알 수 없는 태그 변경 방식입니다"
     if node_id != SETTINGS["local_node"]:
         return "failed", "태그 변경은 관리 호스트의 compose 파일만 할 수 있습니다"
     if not CVE_RE.match(cve):
@@ -3997,16 +4195,27 @@ def act_image_retag(env: Env, state_dir: Path, assets: dict, job: dict, note) ->
     if len(judged) > 1:  # 화면 서버와 같은 규칙이다: 판정 행이 정확히 하나일 때만 진행한다.
         return "failed", "판정 행이 여럿이라 바꾸지 않습니다"
     entry = judged[0] if judged else None
-    if not (isinstance(entry, dict) and entry.get("state") == "vulnerable" and entry.get("pinned") is True
-            and entry.get("retag") is True and isinstance(entry.get("fix"), str)):
+    if nxt:
+        usable = (isinstance(entry, dict) and entry.get("state") == "vulnerable" and entry.get("pinned") is True
+                  and entry.get("retag_next") is True and isinstance(entry.get("fix_next"), str) and entry.get("fix") is None)
+    else:
+        usable = (isinstance(entry, dict) and entry.get("state") == "vulnerable" and entry.get("pinned") is True
+                  and entry.get("retag") is True and isinstance(entry.get("fix"), str))
+    if not usable:
         return "failed", "지금 판정으로는 태그를 바꿀 수 있는 컨테이너가 아닙니다"
     if entry.get("image") != image:
         return "failed", "판정을 낸 뒤 컨테이너의 이미지가 바뀌어 태그를 바꾸지 않았습니다"
-    fix = entry["fix"]
+    fix = entry["fix_next"] if nxt else entry["fix"]
     last = image.rsplit("/", 1)[-1]
     repo_name, cur_tag = (image.rsplit(":", 1) if ":" in last else (image, ""))
     cur, fx = tag_version(cur_tag), tag_version(fix)
-    if not RETAG_FIX_RE.match(fix) or not cur or not fx or len(cur[0]) != 3 or fx[0][:2] != cur[0][:2]:
+    if not RETAG_FIX_RE.match(fix) or not cur or not fx or len(cur[0]) != 3:
+        return "failed", "수정 기준 태그가 현재 태그와 같은 갈래의 버전이 아닙니다" if not nxt else \
+            "수정 기준 태그가 현재 태그보다 높은 다른 갈래의 버전이 아닙니다"
+    if nxt:
+        if fx[0][:2] == cur[0][:2] or not fx[0] > cur[0]:
+            return "failed", "수정 기준 태그가 현재 태그보다 높은 다른 갈래의 버전이 아닙니다"
+    elif fx[0][:2] != cur[0][:2]:
         return "failed", "수정 기준 태그가 현재 태그와 같은 갈래의 버전이 아닙니다"
     ref = parse_image_ref("%s:%s" % (repo_name, fix))
     if ref is None or ref[3]:
@@ -4035,6 +4244,8 @@ def act_image_retag(env: Env, state_dir: Path, assets: dict, job: dict, note) ->
     if not IMAGE_RE.match(new_image) or new_ref is None or new_ref[3] or not (_tag_rank(new_tag) > _tag_rank(cur_tag)):
         return "failed", "새 태그가 현재 버전보다 높지 않아 바꾸지 않았습니다"
     note("새 이미지: %s" % new_image)
+    if nxt:
+        note("다른 갈래로 바꿉니다")
 
     def read_file(path: str, stage: str):
         name = "secdash-compose-%s-%s" % (job["id"], stage)
@@ -4197,7 +4408,7 @@ def act_image_retag(env: Env, state_dir: Path, assets: dict, job: dict, note) ->
             _fail_step(note)
             return "failed", fit("갱신 실패, 컨테이너는 롤백하지 않음: ", reason, ". " + r)
         if container_back(reason):
-            return "failed", fit("갱신 실패, 롤백함: ", reason, "")
+            return "failed", fit("갱신 실패, 롤백함: ", reason, NEXT_ROLLBACK_WARN if nxt else "")
         return "failed", fit("갱신 실패, 롤백도 실패: ", reason, "")
 
     flags = {"file_back": False, "container_back": False}  # 파일을 원본으로 되돌렸는가, 컨테이너 롤백을 시작했는가.
@@ -4259,10 +4470,11 @@ def act_image_retag(env: Env, state_dir: Path, assets: dict, job: dict, note) ->
                         back = container_back("예외로 끝났습니다(%s)" % kind)
                     except Exception:
                         back = False
-                    frag += ". " + ("컨테이너를 이전 이미지로 롤백했습니다" if back else "컨테이너 롤백은 실패했습니다")
+                    frag += ". " + ("컨테이너를 이전 이미지로 롤백했습니다" + (NEXT_ROLLBACK_WARN if nxt else "")
+                                    if back else "컨테이너 롤백은 실패했습니다")
         except Exception:
             frag = "파일 상태를 확인하지 못했습니다"
-        return "failed", head + frag + ("" if where in frag else ". " + where)
+        return "failed", fit(head, frag, "" if where in frag else ". " + where)
     ro = "으로" if new_tag[-1:] in "036" else "로"  # 숫자 0, 3, 6은 받침이 ㄹ이 아니어서 '으로'를 쓴다.
     msg = "%s 태그를 %s에서 %s%s 바꾸고 갱신했습니다. %s의 %s이 바뀌었습니다." % (service, cur_tag, new_tag, ro, project, fname)
     if sec:
@@ -4271,9 +4483,201 @@ def act_image_retag(env: Env, state_dir: Path, assets: dict, job: dict, note) ->
     return "done", msg + " Git 저장소라면 커밋하세요."
 
 
+# ---- 컨테이너 중지와 다시 시작
+# 취약한 컨테이너를 compose 파일은 건드리지 않고 멈춘다. 멈춘 사실은 container-stops.json에 남기고 화면에서 다시 시작할 수 있다.
+# 두 동작 모두 관리 호스트의 컨테이너만 다루고 Docker 명령은 env.local과 DOCKER_BIN으로 실행한다.
+
+STOP_INSPECT_FORMAT = ("{{.Id}}|{{.Name}}|{{.Config.Image}}|{{.State.Status}}|"
+                       "{{index .Config.Labels \"com.docker.compose.project\"}}|"
+                       "{{index .Config.Labels \"com.docker.compose.service\"}}|{{.HostConfig.RestartPolicy.Name}}")
+START_INSPECT_FORMAT = ("{{.State.Status}}|{{index .Config.Labels \"com.docker.compose.project\"}}|"
+                        "{{index .Config.Labels \"com.docker.compose.service\"}}")
+STOP_TIMEOUT = 30
+RESTART_ALWAYS_NOTE = "Docker를 다시 시작하면 이 컨테이너가 다시 뜹니다"
+
+
+def _local_plain(env: Env):
+    """관리 호스트에서 docker를 실행하는 plain(args, timeout)이다. 결과는 (성공 여부, 출력)이다."""
+    def plain(args: list, timeout: int = 120) -> tuple:
+        rc, out = env.local([DOCKER_BIN] + list(args), timeout)
+        return rc == 0, out
+    return plain
+
+
+def _stop_job_check(job: dict) -> tuple:
+    """두 동작이 같이 쓰는 요청 검사다. (실패 결과, None)이나 (None, (node, project, service, cve))를 돌려준다."""
+    node_id, project, service, cve = job["target"], job["project"], job["service"], job.get("cve") or ""
+    if node_id != SETTINGS["local_node"]:
+        return ("failed", "컨테이너 중지와 시작은 관리 호스트의 컨테이너만 할 수 있습니다"), None
+    if not (NAME_RE.fullmatch(project) and NAME_RE.fullmatch(service)):
+        return ("failed", "project나 service 형식이 올바르지 않습니다"), None
+    if not CVE_RE.fullmatch(cve):
+        return ("failed", "CVE 번호 형식이 올바르지 않습니다"), None
+    if not REQUEST_RE.fullmatch(str(job.get("id"))):
+        return ("failed", "작업 번호 형식이 올바르지 않습니다"), None
+    return None, (node_id, project, service, cve)
+
+
+def _kev_stop_rows(kev: dict, node_id: str, project: str, service: str, cve: str) -> tuple:
+    """kev.json에서 그 node의 project와 service 행을 찾는다. (요청 CVE의 행 목록, 그 서비스가 vulnerable인 CVE 목록)이다."""
+    rows: list = []
+    vulnerable: set = set()
+    for it in kev.get("items") if isinstance(kev.get("items"), list) else []:
+        if not (isinstance(it, dict) and isinstance(it.get("cve"), str) and isinstance(it.get("verdicts"), dict)):
+            continue
+        v = it["verdicts"].get(node_id)
+        for ct in (v.get("containers") if isinstance(v, dict) and isinstance(v.get("containers"), list) else []):
+            if isinstance(ct, dict) and ct.get("project") == project and ct.get("service") == service:
+                if it["cve"] == cve:
+                    rows.append(ct)
+                if ct.get("state") == "vulnerable" and CVE_RE.fullmatch(it["cve"]):
+                    vulnerable.add(it["cve"])
+    return rows, vulnerable
+
+
+def act_container_stop(env: Env, state_dir: Path, assets: dict, job: dict, note) -> tuple:
+    """취약한 컨테이너 하나를 멈추고 중지 기록을 남긴다(설계 G2, G6, G8, G9)."""
+    _step(note, "prepare", "컨테이너 조회와 중지 조건을 확인하는 중")
+    fail, ids = _stop_job_check(job)
+    if fail:
+        return fail
+    node_id, project, service, cve = ids
+    protect = SETTINGS["stop_protect"]
+    if protect is None:
+        return "failed", "컨테이너 중지 기능이 꺼져 있습니다(설정 stop_protect가 null)"
+    if project in protect:
+        return "failed", "보호 대상 project라 중지하지 않습니다"
+    plain = _local_plain(env)
+    ok, out = plain(["ps", "-q", "--filter", "label=com.docker.compose.project=" + project,
+                     "--filter", "label=com.docker.compose.service=" + service], 60)
+    if not ok:
+        return "failed", "실행 중인 컨테이너를 조회하지 못했습니다"
+    cids = out.split()
+    if not cids:
+        return "failed", "해당 서비스의 실행 중인 컨테이너를 찾지 못했습니다"
+    if len(cids) > 1 or not re.fullmatch(r"[0-9a-f]{12,64}", cids[0]):
+        return "failed", "같은 서비스의 컨테이너가 여러 개라 중지하지 않습니다"
+    ok, out = plain(["inspect", "--format", STOP_INSPECT_FORMAT, cids[0]], 60)
+    parts = out.strip().split("|") if ok else []
+    if len(parts) != 7:
+        return "failed", "컨테이너 정보를 읽지 못했습니다"
+    cid, name, image, status, lp, ls, restart = parts
+    name = name.lstrip("/")
+    if not (STOP_ID_RE.fullmatch(cid) and CONTAINER_RE.fullmatch(name) and IMAGE_RE.fullmatch(image)
+            and STOP_RESTART_RE.fullmatch(restart)):
+        return "failed", "컨테이너 정보의 형식이 올바르지 않습니다"
+    if (lp, ls) != (project, service) or status != "running":
+        return "failed", "조회한 컨테이너가 요청한 서비스의 실행 중인 컨테이너와 다릅니다"
+    key = stop_key(node_id, project, service)
+    # 판정 확인과 pending 기록을 한 번의 잠금 안에서 한다. 판정이 바뀐 뒤 멈추지 않게 하고 기록을 쓴 뒤 멈추게 하려는 것이다.
+    with state_lock(state_dir):
+        rows, vulnerable = _kev_stop_rows(read_json(state_dir / "kev.json"), node_id, project, service, cve)
+        if len(rows) > 1:
+            return "failed", "판정 행이 여럿이라 중지하지 않습니다"
+        entry = rows[0] if rows else None
+        if not (isinstance(entry, dict) and entry.get("state") == "vulnerable" and entry.get("stoppable") is True):
+            return "failed", "지금 판정으로는 중지할 수 있는 컨테이너가 아닙니다"
+        if entry.get("image") != image:
+            return "failed", "판정을 낸 뒤 컨테이너의 이미지가 바뀌어 중지하지 않았습니다"
+        cves = sorted(vulnerable | {cve})
+        if len(cves) > STOP_CVES_MAX:  # 요청한 CVE는 반드시 넣는다.
+            cves = sorted([cve] + [c for c in cves if c != cve][:STOP_CVES_MAX - 1])
+        stops = load_stops(state_dir)
+        stale = key in stops  # 컨테이너가 떠 있으므로 그 기록은 이미 맞지 않아 덮어쓴다.
+        stops[key] = {"name": name, "image": image, "id": cid, "cves": cves, "at": int(env.now()), "email": job.get("email") or "",
+                      "restart": restart, "job": job["id"], "pending": True}
+        save_stops(state_dir, stops)
+    if stale:  # note는 상태 파일 잠금을 잡으므로 잠금 밖에서 부른다.
+        note("실행 중인 컨테이너에 낡은 중지 기록이 있어 덮어썼습니다")
+    _step(note, "stop", "컨테이너를 멈추는 중(최대 %d초 기다림)" % STOP_TIMEOUT)
+    ok, out = plain(["stop", "-t", str(STOP_TIMEOUT), name], STOP_TIMEOUT + 60)
+    if not ok:
+        with state_lock(state_dir):  # 멈추지 못했으면 이 작업이 쓴 기록만 골라 지운다.
+            stops = load_stops(state_dir)
+            if stops.get(key, {}).get("job") == job["id"]:
+                del stops[key]
+                save_stops(state_dir, stops)
+        return "failed", "컨테이너를 멈추지 못했습니다: " + clean_line(out.strip())[:100]
+    _step(note, "verify", "컨테이너 상태를 확인하는 중")
+    ok, out = plain(["inspect", "--format", "{{.State.Status}}", cid], 60)
+    actual = out.strip() if ok else ""
+    if actual != "exited":
+        # 자동으로 다시 시작하지 않는다. 기록은 pending으로 남겨 두고 다음 컨테이너 조회가 맞춘다.
+        return "failed", "중지 명령은 끝났지만 컨테이너 상태가 exited가 아닙니다(상태 %s). 자동으로 시작하지 않았습니다" % (
+            clean_line(actual)[:20] or "알 수 없음")
+    with state_lock(state_dir):
+        stops = load_stops(state_dir)
+        rec = stops.get(key)
+        if not (isinstance(rec, dict) and rec.get("job") == job["id"]):
+            rec = {"name": name, "image": image, "id": cid, "cves": cves, "email": job.get("email") or "",
+                   "restart": restart, "job": job["id"]}
+        rec.pop("pending", None)
+        rec["at"] = int(env.now())  # 확정한 시각이다. 맞춰 보기가 조회 시작 시각과 견준다.
+        stops[key] = rec
+        save_stops(state_dir, stops)
+    msg = "%s/%s 컨테이너(%s)를 멈췄습니다" % (project, service, name)
+    if restart == "always":
+        msg += ". " + RESTART_ALWAYS_NOTE
+    return "done", msg
+
+
+def act_container_start(env: Env, state_dir: Path, assets: dict, job: dict, note) -> tuple:
+    """중지 기록이 있는 컨테이너를 다시 시작하고 확인되면 기록을 지운다(설계 G2, G6, G8, G9)."""
+    _step(note, "prepare", "중지 기록과 컨테이너 상태를 확인하는 중")
+    fail, ids = _stop_job_check(job)
+    if fail:
+        return fail
+    node_id, project, service, cve = ids
+    key = stop_key(node_id, project, service)
+    with state_lock(state_dir):
+        rec = load_stops(state_dir).get(key)
+    if rec is None:
+        return "failed", "중지 기록이 없어 시작하지 않았습니다"
+    if cve not in rec["cves"]:
+        return "failed", "이 CVE로 멈춘 기록이 아니라 시작하지 않았습니다"
+    plain = _local_plain(env)
+
+    def drop_record() -> None:
+        with state_lock(state_dir):
+            stops = load_stops(state_dir)
+            if key in stops:
+                del stops[key]
+                save_stops(state_dir, stops)
+    ok, out = plain(["inspect", "--format", START_INSPECT_FORMAT, rec["id"]], 60)
+    if not ok:
+        if "no such object" in out.lower():
+            drop_record()
+            return "failed", "기록한 컨테이너가 없어(No such object) 중지 기록을 지웠습니다"
+        return "failed", "컨테이너를 조회하지 못해 시작하지 않았습니다. 중지 기록은 그대로 둡니다"
+    parts = out.strip().split("|")
+    if len(parts) != 3:
+        return "failed", "컨테이너 정보를 읽지 못해 시작하지 않았습니다. 중지 기록은 그대로 둡니다"
+    status, lp, ls = parts
+    if (lp, ls) != (project, service):
+        drop_record()
+        return "failed", "기록한 컨테이너의 서비스가 달라져(%s/%s) 중지 기록을 지웠습니다" % (clean_line(lp)[:30], clean_line(ls)[:30])
+    if status != "exited":
+        drop_record()
+        return "failed", "컨테이너 상태가 exited가 아니라(상태 %s) 중지 기록을 지웠습니다" % (clean_line(status)[:20] or "알 수 없음")
+    _step(note, "start", "컨테이너를 시작하는 중")
+    ok, out = plain(["start", rec["id"]], 60)
+    if not ok:
+        return "failed", "컨테이너를 시작하지 못했습니다: %s. 중지 기록은 그대로 둡니다" % clean_line(out.strip())[:100]
+    _step(note, "verify", "컨테이너 상태를 확인하는 중")
+
+    def pcb(text: str, pct=None) -> None:
+        _detail(note, text, pct)
+    okh, info, _img = wait_container(env, plain, project, service, pcb)
+    if not okh:
+        return "failed", "시작했지만 상태 확인에 실패했습니다(%s). 다음 컨테이너 조회에서 떠 있으면 중지 기록을 지웁니다" % clean_line(info)[:80]
+    drop_record()
+    return "done", "%s/%s 컨테이너를 다시 시작했습니다" % (project, service)
+
+
 EXECUTORS = {
     "rescan": act_rescan, "os_security": act_packages, "os_all": act_packages,
     "reboot": act_reboot, "image_update": act_image_update, "image_retag": act_image_retag,
+    "container_stop": act_container_stop, "container_start": act_container_start,
 }
 
 
@@ -4281,7 +4685,7 @@ EXECUTORS = {
 
 def job_label(job: dict) -> str:
     base = LABELS.get(job.get("action"), "알 수 없는 작업")
-    if job.get("action") in ("image_update", "image_retag"):
+    if job.get("action") in DOCKER_ACTIONS:
         return "%s %s/%s" % (base, job.get("project"), job.get("service"))
     return base
 
@@ -4291,7 +4695,7 @@ def estimate_seconds(state_dir: Path, job: dict) -> int:
     if a in ("os_security", "os_all"):
         node = (read_json(state_dir / "patch.json").get("nodes") or {}).get(job.get("target")) or {}
         return PATCH_TIMEOUT_DNF if node.get("os") == "dnf" else PATCH_TIMEOUT
-    return {"rescan": 1800, "reboot": 900, "image_retag": 1800}.get(a, 1500)
+    return {"rescan": 1800, "reboot": 900, "image_retag": 1800, "container_stop": 300, "container_start": 600}.get(a, 1500)
 
 
 def refresh_after(env: Env, state_dir: Path, assets: dict, job: dict, note) -> None:
@@ -4301,7 +4705,7 @@ def refresh_after(env: Env, state_dir: Path, assets: dict, job: dict, note) -> N
         node = find_ssh_node(assets, job["target"])
         if node is not None:
             rescan_node(state_dir, node, env.runner, env.alias_of, env.now)
-    elif a in ("image_update", "image_retag"):
+    elif a in DOCKER_ACTIONS:  # 중지와 시작도 컨테이너 조회와 판정을 다시 계산한다.
         rescan_images_node(state_dir, job["target"], assets, env.images_runner, env.alias_of, env.http, env.now)
         try:  # 갱신한 컨테이너의 버전으로 KEV 판정을 다시 계산한다. 실패해도 조회 결과에는 영향이 없다.
             refresh_verdicts(state_dir, assets.get("software") or [], env.nvd_http, env.now, env.sleep)
@@ -4384,6 +4788,10 @@ def _jobs_locked(state_dir: Path, assets: dict, env: Env) -> int:
             j["result"] = "프로세스가 중단돼 결과를 알 수 없습니다. 원격 작업은 끝까지 실행됐을 수 있습니다"
             if j.get("action") == "image_retag" and j.get("edited"):
                 j["result"] += ". compose 파일이 바뀌었을 수 있음, 백업: %s" % (j.get("backup") or "알 수 없음")
+            if j.get("action") == "container_stop":
+                j["result"] += ". 컨테이너가 이미 멈췄을 수 있고 중지 기록은 다음 컨테이너 조회에서 맞춥니다"
+            if j.get("action") == "container_start":
+                j["result"] += ". 컨테이너가 이미 시작됐을 수 있으니 상태를 확인하세요"
         if dead:
             save_jobs(state_dir, jobs, env.now())
     for j in dead:
@@ -4409,7 +4817,7 @@ def _jobs_locked(state_dir: Path, assets: dict, env: Env) -> int:
             update_job(state_dir, job["id"], t, status="rejected", finished=int(t), result=REASONS["action"])
             continue
         local = SETTINGS["local_node"]
-        if job["action"] in ("image_update", "image_retag") and local and job["target"] == local and not env.docker_ready():
+        if job["action"] in DOCKER_ACTIONS and local and job["target"] == local and not env.docker_ready():
             skipped.add(job["id"])  # 관리 호스트 Docker가 아직 안 떴다. 큐에 남기고 다음 분에 다시 본다.
             continue
         if ran and (t - started) + estimate_seconds(state_dir, job) > JOBS_BUDGET:

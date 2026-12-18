@@ -1355,7 +1355,8 @@ class ContainerVerdictTest(unittest.TestCase):
             "patched_by": "above_max", "security_tag": False,
             "containers": [{"name": "secdash-grafana-1", "project": "secdash", "service": "grafana",
                             "image": "grafana/grafana-oss:13.0.2", "version": "13.0.2", "state": "patched", "pinned": True,
-                            "fix": None, "retag": False, "fix_next": None, "fix_scope": None, "fix_note": None,
+                            "fix": None, "retag": False, "retag_next": False, "stoppable": False,
+                            "fix_next": None, "fix_scope": None, "fix_note": None,
                             "reason": "NVD 영향 최대 버전 12.0.0보다 높음 (컨테이너 기준)", "affected_max": "12.0.0",
                             "patched_by": "above_max", "security_tag": False}]})
         self.assertEqual(len(self.urls), 1)
@@ -1465,6 +1466,88 @@ class ContainerVerdictTest(unittest.TestCase):
             self.assertFalse(row("hub1", status=bad)["retag"], bad)
         self.assertFalse(row("hub1", project="")["retag"])
         self.assertFalse(row("hub1", service="")["retag"])
+
+    NEXT_MINOR = [{"versionStartIncluding": "13.0.0", "versionEndExcluding": "13.1.4"}]
+    NEXT_MAJOR = [{"versionStartIncluding": "13.0.0", "versionEndExcluding": "14.0.0"}]
+    NEXT_BRANCH = [{"versionStartIncluding": "10.4.0", "versionEndIncluding": "10.4.3"},
+                   {"versionStartIncluding": "10.4.4", "versionEndExcluding": "10.4.6"}]
+
+    def nrow(self, image, ranges, local="hub1", software=None, **over):
+        """local_node를 local로 두고 컨테이너 행 하나를 판정한다. over는 컨테이너 필드를 바꾼다."""
+        c = self.container(image)
+        c.update(over)
+        (self.sd / "nvd-cache.json").unlink(missing_ok=True)
+        with mock.patch.dict(patchd.SETTINGS, {"local_node": local}):
+            return self.apply(self.images(c), client=self.client(body=grafana_body([cpe_range(r) for r in ranges])),
+                              software=software)["hub1"]["containers"][0]
+
+    def test_retag_next_for_minor_and_major_scope(self):
+        r = self.nrow("grafana/grafana:13.0.2", self.NEXT_MINOR)
+        self.assertEqual((r["fix"], r["fix_next"], r["fix_scope"], r["retag"], r["retag_next"]), (None, "13.1.4", "minor", False, True))
+        r = self.nrow("grafana/grafana:13.0.2", self.NEXT_MAJOR)
+        self.assertEqual((r["fix_next"], r["fix_scope"], r["retag"], r["retag_next"]), ("14.0.0", "major", False, True))
+
+    def test_retag_next_is_false_for_branch_scope_and_when_fix_exists(self):
+        r = self.nrow("grafana/grafana:10.4.1", self.NEXT_BRANCH)
+        self.assertEqual((r["fix_next"], r["fix_scope"], r["retag_next"]), ("10.4.6", "branch", False))  # 같은 갈래라 기존 retag 경로다.
+        r = self.nrow("grafana/grafana-oss:11.6.0", [{"versionEndExcluding": "11.6.1"}])
+        self.assertEqual((r["fix"], r["fix_next"], r["retag"], r["retag_next"]), ("11.6.1", None, True, False))
+
+    def test_retag_and_retag_next_are_never_both_true(self):
+        cases = [("grafana/grafana:13.0.2", self.NEXT_MINOR), ("grafana/grafana:13.0.2", self.NEXT_MAJOR),
+                 ("grafana/grafana:10.4.1", self.NEXT_BRANCH), ("grafana/grafana-oss:11.6.0", [{"versionEndExcluding": "11.6.1"}]),
+                 ("grafana/grafana:13.0.2", [{"versionStartIncluding": "13.0.0", "versionEndIncluding": "13.0.5"}]),
+                 ("grafana/grafana:latest", self.NEXT_MINOR), ("grafana/grafana:13.0.2@sha256:" + "a" * 64, self.NEXT_MINOR)]
+        for image, ranges in cases:
+            r = self.nrow(image, ranges)
+            self.assertFalse(r["retag"] and r["retag_next"], image)
+        self.assertTrue(any(self.nrow(i, g)["retag"] for i, g in cases))
+        self.assertTrue(any(self.nrow(i, g)["retag_next"] for i, g in cases))
+
+    def test_retag_next_follows_retag_conditions(self):
+        self.assertTrue(self.nrow("grafana/grafana:13.0.2", self.NEXT_MINOR)["retag_next"])
+        for local in (None, "other"):
+            self.assertFalse(self.nrow("grafana/grafana:13.0.2", self.NEXT_MINOR, local=local)["retag_next"], local)
+        for ok in patchd.IMAGE_OK:
+            self.assertTrue(self.nrow("grafana/grafana:13.0.2", self.NEXT_MINOR, status=ok)["retag_next"], ok)
+        for bad in ("local_build", "no_compose", "portainer_stack", "pinned"):
+            self.assertFalse(self.nrow("grafana/grafana:13.0.2", self.NEXT_MINOR, status=bad)["retag_next"], bad)
+        self.assertFalse(self.nrow("grafana/grafana:13.0.2", self.NEXT_MINOR, project="")["retag_next"])
+        self.assertFalse(self.nrow("grafana/grafana:13.0.2", self.NEXT_MINOR, service="")["retag_next"])
+        for image in ("grafana/grafana:13.0.2@sha256:" + "a" * 64, "grafana/grafana:latest"):
+            self.assertFalse(self.nrow(image, self.NEXT_MINOR)["retag_next"], image)
+
+    def test_retag_next_is_false_for_database_images(self):
+        sw = [{"name": "Grafana", "match": ["grafana"], "nodes": ["hub1"], "os_package": False, "cpe": "grafana:grafana",
+               "images": ["x/grafana-%s" % w for w in patchd.DB_IMAGE_WORDS] + ["x/postgres-team/grafana", "x/other-grafana"]}]
+        for w in patchd.DB_IMAGE_WORDS:
+            r = self.nrow("x/grafana-%s:13.0.2" % w, self.NEXT_MINOR, software=sw)
+            self.assertEqual((r["state"], r["fix_next"], r["retag_next"]), ("vulnerable", "13.1.4", False), w)
+        # 저장소 경로의 마지막 조각만 본다. 앞 조각에 DB 이름이 있어도 막지 않는다.
+        self.assertTrue(self.nrow("x/postgres-team/grafana:13.0.2", self.NEXT_MINOR, software=sw)["retag_next"])
+        self.assertTrue(self.nrow("x/other-grafana:13.0.2", self.NEXT_MINOR, software=sw)["retag_next"])
+
+    def test_stoppable_needs_setting_node_project_and_no_caution(self):
+        def row(protect, **kw):
+            with mock.patch.dict(patchd.SETTINGS, {"stop_protect": protect}):
+                return self.nrow("grafana/grafana-oss:11.6.0", [{"versionEndExcluding": "11.6.1"}], **kw)["stoppable"]
+        self.assertFalse(row(None))  # null이면 중지 기능이 꺼진다.
+        self.assertTrue(row([]))
+        self.assertTrue(row(["other"]))
+        self.assertFalse(row(["secdash"]))  # 보호 project다.
+        self.assertFalse(row([], caution=True))
+        self.assertFalse(row([], local="other"))
+        self.assertFalse(row([], local=None))
+        self.assertFalse(row([], project=""))
+        self.assertFalse(row([], service=""))
+        self.assertTrue(row([], status="local_build"))  # 이미지 상태는 보지 않는다.
+
+    def test_stoppable_is_false_unless_vulnerable(self):
+        with mock.patch.dict(patchd.SETTINGS, {"stop_protect": []}):
+            patched = self.nrow("grafana/grafana-oss:13.0.2", [{"versionEndExcluding": "11.6.1"}])
+            self.assertEqual((patched["state"], patched["stoppable"]), ("patched", False))
+            unknown = self.nrow("grafana/grafana-oss:latest", [{"versionEndExcluding": "11.6.1"}])
+            self.assertEqual((unknown["state"], unknown["stoppable"]), ("unknown", False))
 
     def test_branch_fix_puts_basis_in_node_fixed(self):
         v = self.apply(self.images(self.container("grafana/grafana-oss:11.6.1-security-01")))["hub1"]

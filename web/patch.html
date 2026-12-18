@@ -250,7 +250,9 @@ try { const t = localStorage.getItem('patch-theme'); if (t === 'light' || t === 
   <div id="others"></div>
 </main>
 <script>
-const ACTION_NAME = { rescan: '다시 조회', os_security: '보안 업데이트', os_all: '전체 업데이트', reboot: '재부팅', image_update: '이미지 갱신', image_retag: '태그 변경', vuln_ack: '조치함 표시', vuln_unack: '조치함 취소' };
+const ACTION_NAME = { rescan: '다시 조회', os_security: '보안 업데이트', os_all: '전체 업데이트', reboot: '재부팅', image_update: '이미지 갱신', image_retag: '태그 변경', container_stop: '컨테이너 중지', container_start: '다시 시작', vuln_ack: '조치함 표시', vuln_unack: '조치함 취소' };
+// 같은 서비스에는 아래 동작 가운데 하나만 대기나 실행 중일 수 있다(서버와 patchd가 같은 규칙으로 거절한다).
+const SERVICE_ACTIONS = ['image_update', 'image_retag', 'container_stop', 'container_start'];
 const JOB_NAME = { queued: '대기', running: '실행 중', done: '완료', warning: '주의', failed: '실패', rejected: '거절됨', interrupted: '중단됨' };
 const JOB_LOOK = { done: ['check', 'green'], warning: ['alert', 'orange'], interrupted: ['alert', 'orange'], failed: ['x', 'red'], rejected: ['x', 'red'] };
 const APP_STATUS = {
@@ -438,10 +440,11 @@ function findApp(target, project, service) {
 }
 function jobAction(j) {
   const base = ACTION_NAME[j.action] ?? plain(j.action);
-  if (j.cve && j.action !== 'image_retag') return `${base} ${j.cve}`;
-  if (j.action !== 'image_update' && j.action !== 'image_retag') return base;
+  if (j.cve && !SERVICE_ACTIONS.includes(j.action)) return `${base} ${j.cve}`;
+  if (!SERVICE_ACTIONS.includes(j.action)) return base;
   const c = findApp(j.target, j.project, j.service);
-  return `${base} ${c ? appName(c) : plain(j.project) + '/' + plain(j.service)}`;
+  const name = j.action === 'image_retag' && j.mode === 'next' ? `${base}(다른 갈래)` : base;
+  return `${name} ${c ? appName(c) : plain(j.project) + '/' + plain(j.service)}`;
 }
 
 // 버튼 활성 규칙
@@ -453,11 +456,18 @@ function activeKeys() {
   for (const r of list(st.requests)) if (r.action !== 'setup_check') keys.add(keyOf(r.action, r.target, r.project, r.service, r.cve));
   return keys;
 }
+function serviceBusy(target, project, service) {
+  const same = (x) => SERVICE_ACTIONS.includes(x.action) && x.target === target && (x.project ?? '') === (project ?? '') && (x.service ?? '') === (service ?? '');
+  return list(dict(st.jobs).jobs).some((j) => (j.status === 'queued' || j.status === 'running') && same(j)) || list(st.requests).some(same);
+}
 // 버튼이 꺼져야 하는 이유를 돌려준다. 켜져 있어야 하면 빈 문자열이다(서버가 같은 규칙으로 다시 검사한다).
 function why(action, node, container, target, cve) {
   if (sending) return '요청을 보내는 중입니다';
   if (activeKeys().has(keyOf(action, target, container?.project, container?.service, cve))) return '같은 요청이 이미 대기 중이거나 실행 중입니다';
+  if (SERVICE_ACTIONS.includes(action) && serviceBusy(target, container?.project, container?.service)) return '같은 서비스에 요청이 이미 대기 중이거나 실행 중입니다';
   if (action === 'rescan') return '';
+  // 중지와 다시 시작은 판정 행이나 중지 기록으로 서버가 검사한다. 멈춘 컨테이너는 images.json에 없으므로 여기서는 대기만 본다.
+  if (action === 'container_stop' || action === 'container_start') return '';
   if (action === 'image_retag') {
     const app = findApp(target, container?.project, container?.service);
     if (!app) return '컨테이너를 찾을 수 없습니다';
@@ -490,7 +500,45 @@ function chip(text, cls, title) { return el('span', { class: 'chip ' + (cls ?? '
 
 function matchedKev() { return list(dict(st.kev).items).filter((k) => k.matched === true); }
 
-const VULN_RANK = { open: 0, resolved: 1, patched: 2, ack: 3 };
+const VULN_RANK = { open: 0, resolved: 1, patched: 2, mitigated: 3, ack: 4 };
+
+// 컨테이너 중지 기록(state/container-stops.json)을 읽는 규칙이다. patchd의 stop_mitigated와 같은 입력 표(stop-mitigated-cases.json)로 맞춰 본다.
+const STOP_NODE_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
+const STOP_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
+const STOP_CONTAINER_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
+const STOP_IMAGE_RE = /^[A-Za-z0-9][A-Za-z0-9./_:@-]{0,254}$/;
+const STOP_ID_RE = /^[0-9a-f]{64}$/;
+// 작업 번호(16진수 12자리)다. patchd의 REQUEST_RE와 같다.
+const STOP_JOB_RE = /^[0-9a-f]{12}$/;
+const STOP_RESTART_RE = /^[a-z-]{0,20}$/;
+// 키 "<node>|<project>|<service>"를 나눈다. 형식이 맞지 않으면 null이다.
+function parseStopKey(key) {
+  const parts = String(key).split('|');
+  if (parts.length !== 3 || !STOP_NODE_RE.test(parts[0]) || !STOP_NAME_RE.test(parts[1]) || !STOP_NAME_RE.test(parts[2])) return null;
+  return { node: parts[0], project: parts[1], service: parts[2] };
+}
+function stopRecordOk(key, rec) {
+  if (parseStopKey(key) === null || rec === null || typeof rec !== 'object' || Array.isArray(rec)) return false;
+  const text = (v, re) => typeof v === 'string' && re.test(v);
+  return text(rec.name, STOP_CONTAINER_RE) && text(rec.image, STOP_IMAGE_RE) && text(rec.id, STOP_ID_RE)
+    && Array.isArray(rec.cves) && rec.cves.length >= 1 && rec.cves.length <= 20 && rec.cves.every((c) => text(c, CVE_RE))
+    && Number.isInteger(rec.at) && text(rec.restart, STOP_RESTART_RE) && text(rec.job, STOP_JOB_RE)
+    && (!('pending' in rec) || rec.pending === true);
+}
+// 그 장비의 확정된 중지 기록 가운데 이 CVE가 든 첫 기록을 { key, rec }로 돌려준다. 없으면 null이다.
+function findStop(node, cve, stops) {
+  for (const [key, rec] of Object.entries(dict(stops))) {
+    if (!key.startsWith(node + '|') || !stopRecordOk(key, rec) || rec.pending === true || !rec.cves.includes(cve)) continue;
+    return { key, rec };
+  }
+  return null;
+}
+function stopMitigated(node, cve, item, stops) {
+  if (findStop(node, cve, stops) === null) return false;
+  const verdict = dict(dict(item).verdicts)[node];
+  if (verdict === undefined || verdict === null || typeof verdict !== 'object' || Array.isArray(verdict)) return true;
+  return verdict.source === 'container' && verdict.state === 'patched' && Array.isArray(verdict.containers) && verdict.containers.every((c) => dict(c).state === 'patched');
+}
 function versionOf(id) { const v = dict(dict(st.versions).nodes)[id]; return v && typeof v === 'object' ? v : null; }
 function versionName(vn) { return VERSION_NAME[vn?.kind] ?? plain(vn?.product); }
 // 수정 버전 목록 가운데 장비와 같은 갈래(첫 하이픈 앞)가 있으면 그것만 없으면 전체를 보인다.
@@ -557,10 +605,13 @@ function containerLine(verdict) {
   if (verdict.state === 'vulnerable') return `${used}이 버전은 취약점에 해당합니다`;
   return `${used}${verdict.reason ? `판정하지 못했습니다: ${plain(verdict.reason)}` : '판정하지 못했습니다'}`;
 }
-// 취약점 판정: 조치함 표시가 있으면 초록 보안 업데이트가 모두 적용된 OS 패키지 취약점이면 회색 그 밖에는 빨강이다.
+// 취약점 판정: 조치함 표시가 있거나 컨테이너를 중지해 완화했으면 초록이고 보안 업데이트가 모두 적용된 OS 패키지 취약점이면 회색이며 그 밖에는 빨강이다.
 function vulnState(m, k) {
   const ack = dict(dict(st.acks).acks)[`${m.id}|${k.cve}`] ?? null;
   if (ack) return { k, state: 'ack', ack };
+  const stops = dict(st.stops).stops;
+  const stop = stopMitigated(m.id, k.cve, k, stops) ? findStop(m.id, k.cve, stops) : null;
+  if (stop) return { k, state: 'mitigated', stop: stop.rec, stopKey: stop.key };
   const verdict = dict(k.verdicts)[m.id] ?? null;
   if (verdict?.source === 'container') {
     // 컨테이너 판정은 장비 버전(versions.json)이 아니라 판정이 담은 제품 이름을 쓴다. 판정을 못 한 경우도 빨강으로 두되 판정은 남긴다.
@@ -791,7 +842,8 @@ function levelReason(m) {
     if (m.unverified.length) reasons.push([`컨테이너 ${m.unverified.length}개의 새 버전을 확인하지 못`, '하고', '해']);
     return reasons.map(([stem, mid, end], i) => stem + (i < reasons.length - 1 ? mid : end)).join(' ') + ' 확인 불가';
   } else {
-    return m.os || m.img || m.pkgs ? '보류 중인 업데이트와 조치하지 않은 취약점이 없어 최신' : '해당 취약점이 모두 조치함이거나 버전 확인으로 해결됨';
+    if (!(m.os || m.img || m.pkgs)) return m.vulnInfo.some((v) => v.state === 'mitigated') ? '해당 취약점이 모두 조치함, 버전 확인으로 해결됨, 컨테이너 중지로 완화함 중 하나' : '해당 취약점이 모두 조치함이거나 버전 확인으로 해결됨';
+    return '보류 중인 업데이트와 조치하지 않은 취약점이 없어 최신';
   }
   const head = parts.slice(0, -1).join(', ');
   const last = parts[parts.length - 1];
@@ -983,6 +1035,22 @@ function containerTodo(m, v) {
     // 같은 project와 service의 판정 행이 둘 이상이면 서버와 patchd가 거절하므로 버튼을 내지 않는다.
     const sameRows = (x) => cs.filter((y) => y.project === x.project && y.service === x.service).length;
     const retagable = pinnedBad.find((x) => x.retag === true && typeof x.fix === 'string' && x.fix && sameRows(x) === 1);
+    // 같은 갈래 태그 변경 버튼이 없을 때만 완화 버튼을 낸다(있으면 갱신이 먼저다). 값은 patchd가 계산한 retag_next와 stoppable을 따른다.
+    const nextable = cs.find((x) => x.state === 'vulnerable' && x.retag_next === true && typeof x.fix_next === 'string' && x.fix_next && sameRows(x) === 1);
+    const stoppable = cs.find((x) => x.state === 'vulnerable' && x.stoppable === true && sameRows(x) === 1);
+    const mitigate = (res) => {
+      const buttons = [];
+      if (nextable) {
+        const next = plain(nextable.fix_next);
+        const range = nextable.fix_scope === 'major' ? '큰 버전' : '다른 갈래';
+        buttons.push(actionButton(`태그를 ${next}${euRo(next)} 바꾸고 갱신(${range})`, why('image_retag', m.img, nextable, m.id, k.cve),
+          () => ask('image_retag', m.id, { container: nextable, vuln: k, mode: 'next' })));
+      }
+      if (stoppable) buttons.push(actionButton(ACTION_NAME.container_stop, why('container_stop', m.img, stoppable, m.id, k.cve), () => ask('container_stop', m.id, { container: stoppable, vuln: k })));
+      if (!buttons.length) return res;
+      const waiting = list(st.requests).some((r) => r.target === m.id && r.cve === k.cve);
+      return { withAck: true, nodes: [...res.nodes, ' ', ...buttons, actionButton('이미 조치함', waiting ? '요청을 처리하는 중입니다' : '', () => ask('vuln_ack', m.id, { vuln: k }))] };
+    };
     if (retagable) {
       const fix = plain(retagable.fix);
       const label = fix.includes('-security-') ? `태그를 ${fix} 이상 보안판으로 바꾸고 갱신` : `태그를 ${fix}${euRo(fix)} 바꾸고 갱신`;
@@ -1006,15 +1074,15 @@ function containerTodo(m, v) {
         const next = textOr(c.fix_next, '');
         if (next) {
           const scope = c.fix_scope;
-          if (scope === 'branch') return { nodes: [`NVD 기준으로 같은 갈래의 ${next} 이상이 수정판입니다. ${where} image 태그를 바꾼 뒤 이미지 갱신을 누르세요. `, nvd], withAck: false };
+          if (scope === 'branch') return mitigate({ nodes: [`NVD 기준으로 같은 갈래의 ${next} 이상이 수정판입니다. ${where} image 태그를 바꾼 뒤 이미지 갱신을 누르세요. `, nvd], withAck: false });
           const change = scope === 'major' ? '큰 버전 변경이라' : '다른 갈래로 바꾸는 일이라';
-          return { nodes: [`같은 갈래에서는 수정 기준을 찾지 못했습니다. NVD 기준으로 ${next} 이상이 수정판입니다. ${change} 호환성을 확인한 뒤 ${where} image 태그를 바꾸고 이미지 갱신을 누르세요. `, nvd], withAck: false };
+          return mitigate({ nodes: [`같은 갈래에서는 수정 기준을 찾지 못했습니다. NVD 기준으로 ${next} 이상이 수정판입니다. ${change} 호환성을 확인한 뒤 ${where} image 태그를 바꾸고 이미지 갱신을 누르세요. `, nvd], withAck: false });
         }
-        if (c.fix_note === 'open_ended') return { nodes: ['NVD에 수정 버전이 아직 없습니다. 공지의 완화 방법을 따르세요. ', ...tail], withAck: false };
+        if (c.fix_note === 'open_ended') return mitigate({ nodes: ['NVD에 수정 버전이 아직 없습니다. 공지의 완화 방법을 따르세요. ', ...tail], withAck: false });
       }
-      return { nodes: [`${where} image 태그를 ${max}${euRo(max)} 바꾼 뒤 이미지 갱신을 누르세요. `, ...(fixed || !links.length ? [nvd] : ['공지: ', ...links])], withAck: false };
+      return mitigate({ nodes: [`${where} image 태그를 ${max}${euRo(max)} 바꾼 뒤 이미지 갱신을 누르세요. `, ...(fixed || !links.length ? [nvd] : ['공지: ', ...links])], withAck: false });
     }
-    return { nodes: ['수정 버전은 NVD에서 확인하세요. ', nvd], withAck: false };
+    return mitigate({ nodes: ['수정 버전은 NVD에서 확인하세요. ', nvd], withAck: false });
   }
   if (verdict.state === 'unknown') {
     // 태그가 버전이 아닌(latest 같은) 컨테이너가 새 이미지가 있으면 이미지 갱신으로 고쳐질 수 있다.
@@ -1036,10 +1104,11 @@ function vulnItem(m, v) {
   const k = v.k;
   const key = 'vuln:' + m.id + ':' + k.cve;
   const waitingReqs = list(st.requests).filter((r) => r.target === m.id && r.cve === k.cve);
-  const waitingReq = waitingReqs.find((r) => r.action === 'image_retag') ?? waitingReqs[0];
+  const waitingReq = waitingReqs.find((r) => SERVICE_ACTIONS.includes(r.action)) ?? waitingReqs[0];
   const waiting = !!waitingReq;
   const problem = vulnTitle(k);
   const title = v.state === 'ack' ? `✓ ${plain(k.cve)} ${problem} 조치함(${fmtDate(v.ack.at)})`
+    : v.state === 'mitigated' ? `✓ ${plain(k.cve)} ${problem} 컨테이너 중지로 완화함(${fmtDate(v.stop.at)})`
     : v.state === 'patched' ? `✓ ${plain(k.cve)} ${problem} 버전 확인으로 해결됨`
     : v.state === 'resolved' ? `${plain(k.cve)} ${problem} 해결 가능성 높음` : `${plain(k.cve)} ${problem}`;
   const container = v.verdict?.source === 'container';
@@ -1063,11 +1132,14 @@ function vulnItem(m, v) {
     // 컨테이너 판정이 있으면 버전을 이미 읽었으므로 "제품 이름으로만 판정" 문구를 쓰지 않는다. 이미지 갱신 분기는 버튼이 보이는 줄에 있다.
     if (!container) more.append(el('div', { class: 'muted' }, '장비를 이미 업데이트해 이 취약점이 해결됐으면 누르세요. 화면은 제품 이름으로만 판정해 버전을 확인하지 못합니다.'));
     if (!todo?.withAck) more.append(actionButton('이미 조치함', waiting ? '요청을 처리하는 중입니다' : '', () => ask('vuln_ack', m.id, { vuln: k })));
+  } else if (v.state === 'mitigated') {
+    // 다시 시작 버튼은 장비 카드의 "중지한 컨테이너" 절 하나에만 둔다.
+    more.append(el('div', {}, `중지한 컨테이너: ${plain(v.stop.name)}`), el('div', { class: 'muted' }, '다시 시작은 이 장비의 중지한 컨테이너 목록에서 합니다.'));
   } else if (v.state === 'ack') {
     more.append(el('div', { class: 'muted' }, `표시한 사람: ${plain(v.ack.email)}, ${fmtTime(v.ack.at)}`),
       actionButton('표시 취소', waiting ? '요청을 처리하는 중입니다' : '', () => ask('vuln_unack', m.id, { vuln: k })));
   }
-  const d = el('details', { class: 'vuln ' + (v.state === 'ack' || v.state === 'patched' ? 'ok' : v.state === 'resolved' ? 'gray' : 'open'), open: openKeys.has(key), ontoggle: () => { if (d.open) openKeys.add(key); else openKeys.delete(key); } },
+  const d = el('details', { class: 'vuln ' + (v.state === 'ack' || v.state === 'mitigated' || v.state === 'patched' ? 'ok' : v.state === 'resolved' ? 'gray' : 'open'), open: openKeys.has(key), ontoggle: () => { if (d.open) openKeys.add(key); else openKeys.delete(key); } },
     el('summary', {}, title), more);
   const box = el('div', { class: 'vitem' }, d);
   // 펼치지 않아도 보이는 줄: 우리 장비(판정 문장)와 할 일.
@@ -1078,8 +1150,9 @@ function vulnItem(m, v) {
   if (v.state === 'resolved') box.append(el('div', { class: 'why' }, '이 서버의 보안 업데이트가 모두 적용되어 해결됐을 가능성이 높습니다.'));
   if (v.state === 'open' && v.unknownSec) box.append(el('div', { class: 'why orange' }, '보안 업데이트 적용 여부를 알 수 없음'));
   if (waiting) {
-    box.append(el('div', { class: 'why' }, waitingReq.action === 'image_retag'
-      ? `태그 변경 요청이 접수되어 ${hostName()}${iGa(hostName())} 가져가기를 기다리는 중입니다.`
+    const fetched = { image_retag: '태그 변경', container_stop: '컨테이너 중지', container_start: '다시 시작' }[waitingReq.action];
+    box.append(el('div', { class: 'why' }, fetched
+      ? `${fetched} 요청이 접수되어 ${hostName()}${iGa(hostName())} 가져가기를 기다리는 중입니다.`
       : `조치함 요청이 접수되어 ${hostName()}${iGa(hostName())} 반영하기를 기다리는 중입니다.`));
   }
   return box;
@@ -1089,11 +1162,28 @@ function vulnSection(m) {
   const reds = m.redVulns.length;
   const acks = m.vulnInfo.filter((v) => v.state === 'ack').length;
   const resolved = m.vulnInfo.filter((v) => v.state === 'resolved').length;
+  const mitigated = m.vulnInfo.filter((v) => v.state === 'mitigated').length;
   const patched = m.vulnInfo.filter((v) => v.state === 'patched').length;
-  const extra = [acks ? `조치함 ${acks}개` : '', patched ? `버전 확인으로 해결됨 ${patched}개` : '', resolved ? `해결 가능성 높음 ${resolved}개` : ''].filter(Boolean).join(', ');
+  const extra = [acks ? `조치함 ${acks}개` : '', mitigated ? `컨테이너 중지로 완화함 ${mitigated}개` : '', patched ? `버전 확인으로 해결됨 ${patched}개` : '', resolved ? `해결 가능성 높음 ${resolved}개` : ''].filter(Boolean).join(', ');
   const sec = el('div', { class: 'sec' }, el('div', { class: 'sec-title ' + (reds ? 'red' : 'green') }, icon('bug', 15), `해당 취약점 ${reds}개`, extra ? el('span', { class: 'muted', style: 'font-weight:400' }, `(${extra})`) : null));
   for (const v of m.vulnInfo) sec.append(vulnItem(m, v));
   return sec;
+}
+
+// 그 장비에서 확정된 중지 기록을 kev.json과 상관없이 보인다. 최근 30일 KEV에서 CVE가 빠져도 멈춘 컨테이너는 여기서 다시 시작할 수 있다.
+// 기록이 없으면 null이다. 형식이 어긋난 기록과 아직 확정되지 않은 기록은 건너뛴다.
+function stoppedSection(m) {
+  const rows = [];
+  for (const [key, rec] of Object.entries(dict(dict(st.stops).stops))) {
+    const where = parseStopKey(key);
+    if (where === null || where.node !== m.id || !stopRecordOk(key, rec) || rec.pending === true) continue;
+    const busy = why('container_start', null, where, m.id, rec.cves[0]);
+    rows.push(el('div', { class: 'stoprow', style: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:4px 0' },
+      el('span', {}, `${plain(where.project)}/${plain(where.service)} (${plain(rec.name)}), ${fmtDate(rec.at)} 중지`),
+      actionButton(ACTION_NAME.container_start, busy, () => ask('container_start', m.id, { stop: rec, stopKey: key, vuln: { cve: rec.cves[0] } }))));
+  }
+  if (!rows.length) return null;
+  return el('div', { class: 'sec' }, el('div', { class: 'sec-title' }, icon('box', 15), `중지한 컨테이너 ${rows.length}개`), ...rows);
 }
 
 function activeOn(id) {
@@ -1140,6 +1230,8 @@ function deviceCard(m) {
   if (m.pkgs) card.append(pkgSection(m));
   if (m.img) card.append(appSection(m));
   if (m.vulnInfo.length) card.append(vulnSection(m));
+  const stopped = stoppedSection(m);
+  if (stopped) card.append(stopped);
   if (!m.os && !m.img && !m.pkgs) card.append(el('div', { class: 'muted' }, '이 장비는 화면에서 업데이트할 수 없습니다. 장비 관리 화면에서 직접 업데이트하세요.'));
   return card;
 }
@@ -1265,14 +1357,26 @@ function describe(action, target, ctx) {
       { text: '취소하면 이 취약점을 다시 조치하지 않은 것으로 세고 알립니다.' }] };
   }
   const c = ctx.container ?? {};
+  if (action === 'container_stop') {
+    return { title: `${L}: ${ACTION_NAME.container_stop}(${plain(c.project)}/${plain(c.service)})`, confirm: '컨테이너 중지 요청', lines: [
+      { text: `${plain(c.project)}/${plain(c.service)} 컨테이너를 멈춥니다. 이 서비스와 그것을 쓰는 화면이나 도메인은 멈춘 동안 쓸 수 없습니다. compose 파일은 바꾸지 않고 이 화면에서 다시 시작할 수 있습니다.` }] };
+  }
+  if (action === 'container_start') {
+    const where = parseStopKey(ctx.stopKey) ?? {};
+    return { title: `${L}: ${ACTION_NAME.container_start}(${plain(where.project)}/${plain(where.service)})`, confirm: '다시 시작 요청', lines: [
+      { text: `${plain(where.project)}/${plain(where.service)} 컨테이너(${plain(dict(ctx.stop).name)})를 다시 시작합니다. 시작한 뒤 상태를 확인하고 이 취약점을 다시 판정합니다.` },
+      { text: '아직 수정하지 않은 버전이면 이 취약점이 다시 해당으로 나타납니다.', kind: 'note' }] };
+  }
   if (action === 'image_retag') {
     const image = String(c.image ?? '');
     const tag = /:([^:/]+)$/.exec(image)?.[1] ?? textOr(c.version, '현재 태그');
+    const next = ctx.mode === 'next';
     return { title: `${L}: ${ACTION_NAME.image_retag}(${plain(c.project)}/${plain(c.service)})`, confirm: '태그 변경 요청', lines: [
-      { text: `${plain(c.project)}/${plain(c.service)} 태그를 ${tag}에서 ${plain(c.fix)} 기준으로 바꾸고 다시 띄웁니다. 실제 태그는 레지스트리에서 고릅니다(보안판 번호는 확인하지 않음). 데이터 백업 없이 진행합니다.` },
+      { text: `${plain(c.project)}/${plain(c.service)} 태그를 ${tag}에서 ${plain(next ? c.fix_next : c.fix)} 기준으로 바꾸고 다시 띄웁니다. 실제 태그는 레지스트리에서 고릅니다(보안판 번호는 확인하지 않음). 데이터 백업 없이 진행합니다.` },
       { text: `${host}의 compose 파일 한 줄을 바꿉니다. 원본은 백업해 둡니다. 다시 띄우기 전에 실패하면 파일만 되돌리고 다시 띄운 뒤 실패하면 파일을 되돌린 다음 컨테이너를 이전 이미지로 되돌립니다. 파일을 되돌리지 못하면 컨테이너는 그대로 두고 백업 위치를 알립니다. Git 저장소라면 바뀐 파일을 직접 커밋하십시오.`, kind: 'note' },
       { text: '시간 초과로 상태를 확인하지 못했거나 그 사이 파일이 다른 내용으로 바뀌었으면 손대지 않고 백업 위치만 알립니다.', kind: 'note' },
-      { text: '새 버전이 데이터 구조를 바꾸면 되돌린 옛 버전이 그 데이터를 읽지 못할 수 있습니다. 데이터는 백업하지 않습니다.', kind: 'note' }] };
+      { text: '새 버전이 데이터 구조를 바꾸면 되돌린 옛 버전이 그 데이터를 읽지 못할 수 있습니다. 데이터는 백업하지 않습니다.', kind: 'note' },
+      ...(next ? [{ text: '다른 갈래(또는 큰 버전)로 바꿉니다. 새 버전이 데이터 구조를 바꾸면 실패했을 때 되돌린 옛 버전이 데이터를 읽지 못할 수 있습니다. 중요한 데이터는 먼저 백업하세요.', kind: 'emph' }] : [])] };
   }
   const lines = [{ text: `${L} 서버의 ${c.project}/${c.service}(${c.image}) 컨테이너를 새 이미지로 갱신합니다. 이미지를 다시 받아 컨테이너를 새로 만듭니다.` }];
   if (c.status === 'up_to_date') lines.push({ text: '이미 최신으로 보입니다. 같은 태그를 다시 받아 확인하며 새 이미지가 없으면 바뀌는 것이 없습니다.', kind: 'note' });
@@ -1349,7 +1453,9 @@ async function ask(action, target, ctx) {
   if (!(await askConfirm(d.title, d.lines, d.confirm))) return;
   const body = { action, target };
   if (action === 'image_update') { body.project = ctx.container.project; body.service = ctx.container.service; }
-  if (action === 'image_retag') { body.project = ctx.container.project; body.service = ctx.container.service; body.cve = ctx.vuln.cve; }
+  if (action === 'image_retag') { body.project = ctx.container.project; body.service = ctx.container.service; body.cve = ctx.vuln.cve; if (ctx.mode === 'next') body.mode = 'next'; }
+  if (action === 'container_stop') { body.project = ctx.container.project; body.service = ctx.container.service; body.cve = ctx.vuln.cve; }
+  if (action === 'container_start') { const where = parseStopKey(ctx.stopKey) ?? {}; body.project = where.project; body.service = where.service; body.cve = ctx.vuln.cve; }
   if (action === 'vuln_ack' || action === 'vuln_unack') body.cve = ctx.vuln.cve;
   sending = true; render();
   const r = await postRequest(body);

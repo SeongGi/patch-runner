@@ -640,7 +640,7 @@ class SettingsTest(unittest.TestCase):
         got = patchd.load_settings(Path(self._tmp.name) / "none.json")
         self.assertEqual(got, {"local_node": None, "proxy_node": None, "timezone": "UTC", "cli_image": None,
                                "caution": {"name_prefixes": [], "image_contains": []}, "telegram_env": None,
-                               "health_units": [], "health_nft_table": None})
+                               "health_units": [], "health_nft_table": None, "stop_protect": None})
         got["caution"]["name_prefixes"].append("x")  # 기본값 원본이 바뀌면 안 된다.
         self.assertEqual(patchd.DEFAULT_SETTINGS["caution"]["name_prefixes"], [])
 
@@ -649,8 +649,21 @@ class SettingsTest(unittest.TestCase):
                 "cli_image": "docker:29.10.1-cli@sha256:" + "a" * 64,
                 "caution": {"name_prefixes": ["shop-gw", "blog.web"], "image_contains": ["oauth2-proxy", "a/b"]},
                 "telegram_env": "~/.config/bot/tg.env",
-                "health_units": ["fail2ban", "nginx_proxy"], "health_nft_table": "geo_filter"}
+                "health_units": ["fail2ban", "nginx_proxy"], "health_nft_table": "geo_filter",
+                "stop_protect": ["secdash-web", "login-gate"]}
         self.assertEqual(self.load(data), data)
+
+    def test_stop_protect_null_empty_and_list(self):
+        self.assertIsNone(self.load({})["stop_protect"])  # 키가 없으면 중지 기능이 꺼진다.
+        self.assertIsNone(self.load({"stop_protect": None})["stop_protect"])
+        self.assertEqual(self.load({"stop_protect": []})["stop_protect"], [])  # 빈 목록은 켜짐이다.
+        self.assertEqual(self.load({"stop_protect": ["a", "b.c-d_e"]})["stop_protect"], ["a", "b.c-d_e"])
+        self.assertEqual(self.load({"stop_protect": ["x"] * 50})["stop_protect"], ["x"] * 50)
+
+    def test_stop_protect_checks(self):
+        for bad in ("web", {"a": 1}, 5, ["bad name"], [1], ["a/b"], ["-x"], [""], ["a\n"], ["x"] * 51, [None]):
+            with self.subTest(bad=bad):
+                self.bad({"stop_protect": bad})
 
     def test_partial_file_keeps_other_defaults(self):
         got = self.load({"local_node": "mgmt", "caution": {"image_contains": ["x"]}})

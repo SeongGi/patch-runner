@@ -19,10 +19,20 @@ PREFIX = "/patch"
 PAGE = pathlib.Path(__file__).with_name("patch.html")
 MAX_BODY = 4096
 MAX_STATE_BYTES = 5_000_000
-ACTIONS = ("rescan", "os_security", "os_all", "reboot", "image_update", "image_retag", "vuln_ack", "vuln_unack", "setup_check")
+ACTIONS = ("rescan", "os_security", "os_all", "reboot", "image_update", "image_retag", "container_stop", "container_start", "vuln_ack", "vuln_unack", "setup_check")
+# 같은 (target, project, service)에는 아래 동작 가운데 하나만 대기나 실행 중일 수 있다(patchd도 같은 규칙으로 거절한다).
+SERVICE_ACTIONS = ("image_update", "image_retag", "container_stop", "container_start")
 IMAGE_OK = ("update_available", "up_to_date", "unknown", "rate_limited")
 CVE_RE = re.compile(r"^CVE-[0-9]{4}-[0-9]{4,}$")
 NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
+# 중지 기록(container-stops.json) 검사용 형식이다. patchd와 같은 값을 쓴다.
+NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
+CONTAINER_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
+IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9./_:@-]{0,254}$")
+STOP_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+# 작업 번호(16진수 12자리)다. patchd의 REQUEST_RE와 같다.
+STOP_JOB_RE = re.compile(r"^[0-9a-f]{12}$")
+RESTART_RE = re.compile(r"^[a-z-]{0,20}$")
 REQUEST_FILE_RE = re.compile(r"^[0-9a-f]{12}\.json$")
 ACTIVE_JOB = ("queued", "running")
 VULN_ACTIONS = ("vuln_ack", "vuln_unack")
@@ -194,6 +204,14 @@ def setup_summary(cfg):
     return {"updated": data.get("updated"), "items": items[:SETUP_STATUS_ITEMS] if isinstance(items, list) else []}
 
 
+def public_stops(data):
+    """중지 기록을 상태 응답에 내보낼 꼴로 돌려준다. 기록마다 email 키를 뺀다(화면은 쓰지 않는다). 읽은 값은 건드리지 않는다."""
+    records = data.get("stops") if isinstance(data, dict) else None
+    if not isinstance(records, dict):
+        return data
+    return dict(data, stops={k: ({f: v for f, v in r.items() if f != "email"} if isinstance(r, dict) else r) for k, r in records.items()})
+
+
 def build_status(cfg, email):
     return {
         "now": int(time.time()),
@@ -204,6 +222,7 @@ def build_status(cfg, email):
         "packages": read_json(cfg.state_dir / "packages.json"),
         "jobs": read_json(cfg.state_dir / "jobs.json"),
         "acks": read_json(cfg.state_dir / "vuln-acks.json"),
+        "stops": public_stops(read_json(cfg.state_dir / "container-stops.json")),
         "versions": read_json(cfg.state_dir / "versions.json"),
         "requests": pending_requests(cfg),
         "setup": setup_summary(cfg),
@@ -294,8 +313,70 @@ def setup_busy(cfg, now=None):
     return False
 
 
-def validate_retag(payload, target, images, kev, clean):
-    """image_retag 요청을 검사한다. kev.json 판정이 그 컨테이너의 태그 변경을 허용할 때만 받는다. 목표 태그는 요청에 담지 않는다."""
+def stop_record_ok(key, rec):
+    """중지 기록 하나가 G9 형식인지 본다. 키는 <node>|<project>|<service>이고 하나라도 어긋나면 False다."""
+    parts = key.split("|") if isinstance(key, str) else []
+    if len(parts) != 3 or not NODE_ID_RE.fullmatch(parts[0]) or not NAME_RE.fullmatch(parts[1]) or not NAME_RE.fullmatch(parts[2]):
+        return False
+    if not isinstance(rec, dict):
+        return False
+
+    # fullmatch로 맞춰 끝 줄바꿈을 받지 않는다(patchd와 같다). 패턴의 ^와 $는 그대로 둔다.
+    def text(value, pattern):
+        return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+    cves = rec.get("cves")
+    return (
+        text(rec.get("name"), CONTAINER_RE) and text(rec.get("image"), IMAGE_RE) and text(rec.get("id"), STOP_ID_RE)
+        and isinstance(cves, list) and 1 <= len(cves) <= 20 and all(text(c, CVE_RE) for c in cves)
+        and type(rec.get("at")) is int and text(rec.get("restart"), RESTART_RE) and text(rec.get("job"), STOP_JOB_RE)
+        and ("pending" not in rec or rec["pending"] is True)
+    )
+
+
+def verdict_rows(payload, target, kev):
+    """요청의 project, service, cve 형식을 보고 kev.json에서 그 컨테이너의 판정 행을 모은다. (problem, project, service, cve, rows)를 돌려준다."""
+    project = payload.get("project")
+    service = payload.get("service")
+    cve = payload.get("cve")
+    if not (isinstance(project, str) and NAME_RE.match(project) and isinstance(service, str) and NAME_RE.match(service)):
+        return (400, MSG_FORMAT), None, None, None, None
+    if not (isinstance(cve, str) and CVE_RE.match(cve)):
+        return (400, MSG_FORMAT), None, None, None, None
+    items = (kev or {}).get("items")
+    item = next((k for k in (items if isinstance(items, list) else []) if isinstance(k, dict) and k.get("cve") == cve), None)
+    if item is None:
+        return (400, MSG_CVE), None, None, None, None
+    verdicts = item.get("verdicts")
+    verdict = verdicts.get(target) if isinstance(verdicts, dict) else None
+    if not isinstance(verdict, dict):
+        return (400, MSG_TARGET), None, None, None, None
+    judged = [
+        c
+        for c in (verdict.get("containers") if isinstance(verdict.get("containers"), list) else [])
+        if isinstance(c, dict) and c.get("project") == project and c.get("service") == service
+    ]
+    if not judged:
+        return (400, MSG_CONTAINER), None, None, None, None
+    return None, project, service, cve, judged
+
+
+def validate_stop(payload, target, kev, clean):
+    """container_stop 요청을 검사한다. 판정 행이 정확히 하나이고 vulnerable이며 stoppable일 때만 받는다."""
+    problem, project, service, cve, judged = verdict_rows(payload, target, kev)
+    if problem is not None:
+        return problem, None
+    row = judged[0]
+    if len(judged) != 1 or not (row.get("state") == "vulnerable" and row.get("stoppable") is True):
+        return (400, MSG_DISABLED), None
+    clean["project"] = project
+    clean["service"] = service
+    clean["cve"] = cve
+    return None, clean
+
+
+def validate_start(payload, target, stops, clean):
+    """container_start 요청을 검사한다. 확정된 중지 기록이 있고 그 기록의 cves에 요청 cve가 있을 때만 받는다."""
     project = payload.get("project")
     service = payload.get("service")
     cve = payload.get("cve")
@@ -303,27 +384,42 @@ def validate_retag(payload, target, images, kev, clean):
         return (400, MSG_FORMAT), None
     if not (isinstance(cve, str) and CVE_RE.match(cve)):
         return (400, MSG_FORMAT), None
-    items = (kev or {}).get("items")
-    item = next((k for k in (items if isinstance(items, list) else []) if isinstance(k, dict) and k.get("cve") == cve), None)
-    if item is None:
-        return (400, MSG_CVE), None
-    verdicts = item.get("verdicts")
-    verdict = verdicts.get(target) if isinstance(verdicts, dict) else None
-    if not isinstance(verdict, dict):
-        return (400, MSG_TARGET), None
-    judged = [
-        c
-        for c in (verdict.get("containers") if isinstance(verdict.get("containers"), list) else [])
-        if isinstance(c, dict) and c.get("project") == project and c.get("service") == service
-    ]
-    if not judged:
+    records = (stops or {}).get("stops")
+    key = "%s|%s|%s" % (target, project, service)
+    rec = records.get(key) if isinstance(records, dict) else None
+    if not stop_record_ok(key, rec):
         return (400, MSG_CONTAINER), None
+    if rec.get("pending") is True:
+        return (400, MSG_DISABLED), None
+    if cve not in rec["cves"]:
+        return (400, MSG_CVE), None
+    clean["project"] = project
+    clean["service"] = service
+    clean["cve"] = cve
+    return None, clean
+
+
+def validate_retag(payload, target, images, kev, clean):
+    """image_retag 요청을 검사한다. kev.json 판정이 그 컨테이너의 태그 변경을 허용할 때만 받는다. 목표 태그는 요청에 담지 않는다.
+
+    mode가 없으면 같은 갈래 수정판(retag, fix)을 따르고 mode가 "next"이면 다른 갈래 기준(retag_next, fix_next)을 따른다.
+    """
+    if "mode" in payload and payload["mode"] != "next":
+        return (400, MSG_FORMAT), None
+    mode = payload.get("mode")
+    problem, project, service, cve, judged = verdict_rows(payload, target, kev)
+    if problem is not None:
+        return problem, None
     # 같은 컨테이너의 판정 행이 둘 이상이면 어느 행을 따를지 정할 수 없어 거절한다(patchd 실행기도 같은 규칙이다).
     row = judged[0]
-    if len(judged) != 1 or not (
-        row.get("state") == "vulnerable" and row.get("pinned") is True and row.get("retag") is True
-        and isinstance(row.get("fix"), str) and row["fix"].strip()
-    ):
+    if mode == "next":
+        allowed = row.get("state") == "vulnerable" and row.get("retag_next") is True and isinstance(row.get("fix_next"), str) and row["fix_next"].strip()
+    else:
+        allowed = (
+            row.get("state") == "vulnerable" and row.get("pinned") is True and row.get("retag") is True
+            and isinstance(row.get("fix"), str) and row["fix"].strip()
+        )
+    if len(judged) != 1 or not allowed:
         return (400, MSG_DISABLED), None
     nodes = (images or {}).get("nodes")
     node = nodes.get(target) if isinstance(nodes, dict) else None
@@ -340,10 +436,12 @@ def validate_retag(payload, target, images, kev, clean):
     clean["project"] = project
     clean["service"] = service
     clean["cve"] = cve
+    if mode == "next":
+        clean["mode"] = "next"
     return None, clean
 
 
-def validate(payload, patch, images, kev=None, acks=None):
+def validate(payload, patch, images, kev=None, acks=None, stops=None):
     """요청을 지금 상태 파일과 버튼 활성 규칙에 맞춰 검사한다. 통과하면 (None, 정리한 요청)을 돌려준다."""
     if not isinstance(payload, dict):
         return (400, MSG_FORMAT), None
@@ -354,10 +452,12 @@ def validate(payload, patch, images, kev=None, acks=None):
     if action == "setup_check":
         return validate_setup(payload)
     allowed_keys = {"action", "target"}
-    if action in ("image_update", "image_retag"):
+    if action in SERVICE_ACTIONS:
         allowed_keys |= {"project", "service"}
-    if action in VULN_ACTIONS or action == "image_retag":
+    if action in VULN_ACTIONS or action in ("image_retag", "container_stop", "container_start"):
         allowed_keys |= {"cve"}
+    if action == "image_retag":
+        allowed_keys |= {"mode"}
     if set(payload) - allowed_keys or not isinstance(target, str):
         return (400, MSG_FORMAT), None
     clean = {"action": action, "target": target}
@@ -388,6 +488,12 @@ def validate(payload, patch, images, kev=None, acks=None):
 
     if action == "image_retag":
         return validate_retag(payload, target, images, kev, clean)
+
+    if action == "container_stop":
+        return validate_stop(payload, target, kev, clean)
+
+    if action == "container_start":
+        return validate_start(payload, target, stops, clean)
 
     if action == "image_update":
         project = payload.get("project")
@@ -425,12 +531,23 @@ def validate(payload, patch, images, kev=None, acks=None):
 
 
 def is_duplicate(clean, cfg, jobs):
-    key = request_key(clean)
-    if any(request_key(item) == key for item in pending_requests(cfg)):
+    """같은 요청이 대기 중이거나 실행 중인지 본다. 서비스 동작은 cve와 동작이 달라도 같은 서비스에 하나만 받는다."""
+    if clean["action"] in SERVICE_ACTIONS:
+        where = (clean["target"], clean.get("project"), clean.get("service"))
+
+        def same(item):
+            return item.get("action") in SERVICE_ACTIONS and (item.get("target"), item.get("project"), item.get("service")) == where
+    else:
+        key = request_key(clean)
+
+        def same(item):
+            return request_key(item) == key
+
+    if any(same(item) for item in pending_requests(cfg)):
         return True
     items = (jobs or {}).get("jobs")
     for job in items if isinstance(items, list) else []:
-        if isinstance(job, dict) and job.get("status") in ACTIVE_JOB and request_key(job) == key:
+        if isinstance(job, dict) and job.get("status") in ACTIVE_JOB and same(job):
             return True
     return False
 
@@ -595,7 +712,8 @@ class Handler(BaseHTTPRequestHandler):
         with WRITE_LOCK:
             problem, clean = validate(
                 payload, read_json(cfg.state_dir / "patch.json"), read_json(cfg.state_dir / "images.json"),
-                read_json(cfg.state_dir / "kev.json"), read_json(cfg.state_dir / "vuln-acks.json"))
+                read_json(cfg.state_dir / "kev.json"), read_json(cfg.state_dir / "vuln-acks.json"),
+                read_json(cfg.state_dir / "container-stops.json"))
             if problem is not None:
                 self._error(problem[0], problem[1], "거절:검증")
                 return

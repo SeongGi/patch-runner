@@ -190,6 +190,7 @@ OAUTH2_PROXY_COOKIE_SECRET=<python3 -c 'import secrets; print(secrets.token_urls
 | `timezone` | `schedule`에 시간대가 없을 때 쓰는 시간대 | `"UTC"` |
 | `cli_image` | 컨테이너 안에서 compose를 돌릴 때 쓰는 docker CLI 이미지(digest 고정 권장) | 코드의 기본값 |
 | `caution.name_prefixes`, `caution.image_contains` | 화면 접속에 관련된 컨테이너를 고르는 규칙 | 빈 목록 |
+| `stop_protect` | 컨테이너 중지 버튼에서 뺄 compose project 이름 목록. 화면과 로그인 게이트가 든 project를 넣습니다. `null`이면 중지 기능이 꺼집니다. 빈 목록이면 주의 표시 컨테이너를 뺀 모든 project를 멈출 수 있습니다. | `null` |
 | `telegram_env` | 텔레그램 봇 토큰과 chat id를 담은 파일 경로 | `~/.config/patch-runner/telegram.env` |
 | `health_units` | 재부팅 전후에 상태를 비교할 systemd 유닛 이름 목록(최대 10개) | 빈 목록 |
 | `health_nft_table` | 재부팅 전후에 있는지 비교할 nft `inet` 표 이름. 없으면 이 점검을 하지 않습니다. | `null` |

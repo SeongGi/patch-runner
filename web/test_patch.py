@@ -67,7 +67,7 @@ IMAGES_JSON = {
 
 # 공개 저장소 비밀 검사가 문서용이 아닌 IP 모양을 걸러 내므로 시험용 주소는 밑줄로 쓰고 점으로 바꿔 쓴다.
 A = lambda text: text.replace("_", ".")  # noqa: E731
-ABSENT = object()  # 요청 본문에서 키를 빼라는 표시다.
+ABSENT = object()  # 요청 본문이나 기록에서 키를 빼라는 표시다.
 SETUP_GOOD = {"action": "setup_check", "target": "web9", "ssh": "deploy@192.0.2.10", "port": 2200, "mode": "server", "key": "patchd", "kind": "server", "title": "예제 서버"}
 
 
@@ -610,14 +610,15 @@ class PatchServerTest(unittest.TestCase):
             self.assertEqual((resp.status, body["error"]), (400, patch.MSG_FORMAT), payload)
         self.assertEqual(self.leftovers(), [])
 
-    def test_image_retag_duplicate_is_409_and_image_update_is_separate(self):
+    def test_image_retag_duplicate_is_409_and_so_is_image_update_of_the_same_service(self):
         self.write_retag_state()
         self.assertEqual(self.post(self.RETAG)[0].status, 201)
         resp, body = self.post(self.RETAG)
         self.assertEqual((resp.status, body["error"]), (409, patch.MSG_DUP))
-        # 같은 컨테이너의 이미지 갱신은 요청 키가 달라 중복이 아니다.
-        self.assertEqual(self.post({"action": "image_update", "target": "hub1", "project": "secdash", "service": "grafana"})[0].status, 201)
-        self.assertEqual(len(self.request_files()), 2)
+        # 같은 서비스에는 동작이 달라도 하나만 받는다(설계 G6-9). 다른 서비스의 이미지 갱신은 받는다.
+        resp, body = self.post({"action": "image_update", "target": "hub1", "project": "secdash", "service": "grafana"})
+        self.assertEqual((resp.status, body["error"]), (409, patch.MSG_DUP))
+        self.assertEqual(len(self.request_files()), 1)
 
     def test_image_retag_requests_show_up_in_status_with_cve(self):
         self.write_retag_state()
@@ -661,6 +662,301 @@ class PatchServerTest(unittest.TestCase):
         kev["items"][0]["verdicts"]["hub1"]["containers"] = [rows[0], dict(rows[0], service="web", retag=False)]
         write_json(path, kev)
         self.assertEqual(self.post(self.RETAG)[0].status, 201)
+
+    # POST: 다른 갈래 태그 변경(mode next)
+
+    NEXT = dict(RETAG, mode="next")
+
+    def write_next_state(self, **over):
+        """같은 갈래 수정판은 없고 다른 갈래 기준(fix_next)만 있는 취약한 컨테이너 하나를 둔다."""
+        row = {"retag": False, "fix": None, "retag_next": True, "fix_next": "12.0.1", "fix_scope": "minor"}
+        row.update(over)
+        self.write_retag_state(**row)
+
+    def test_image_retag_next_writes_request_with_mode(self):
+        self.write_next_state()
+        resp, body = self.post(self.NEXT)
+        self.assertEqual(resp.status, 201, body)
+        record = json.loads(self.request_files()[0].read_text(encoding="utf-8"))
+        record.pop("created")
+        self.assertEqual(record, dict(self.NEXT, id=body["id"], email="owner@example.com"))
+        self.assertNotIn("fix_next", record)
+
+    def test_image_retag_next_refuses_what_the_verdict_does_not_allow(self):
+        cases = [
+            ({"retag_next": False}, patch.MSG_DISABLED),
+            ({"retag_next": "yes"}, patch.MSG_DISABLED),
+            ({"fix_next": None}, patch.MSG_DISABLED),
+            ({"fix_next": ""}, patch.MSG_DISABLED),
+            ({"fix_next": 12}, patch.MSG_DISABLED),
+            ({"state": "patched"}, patch.MSG_DISABLED),
+            ({"project": "other"}, patch.MSG_CONTAINER),
+        ]
+        for over, message in cases:
+            self.write_next_state(**over)
+            resp, body = self.post(self.NEXT)
+            self.assertEqual((resp.status, body["error"]), (400, message), over)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_image_retag_next_refuses_two_verdict_rows(self):
+        self.write_next_state()
+        path = self.state / "kev.json"
+        kev = json.loads(path.read_text(encoding="utf-8"))
+        rows = kev["items"][0]["verdicts"]["hub1"]["containers"]
+        kev["items"][0]["verdicts"]["hub1"]["containers"] = [rows[0], dict(rows[0], name="secdash-grafana-2")]
+        write_json(path, kev)
+        self.assertEqual(self.post(self.NEXT)[1]["error"], patch.MSG_DISABLED)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_image_retag_next_still_needs_an_updatable_container_status(self):
+        self.write_next_state()
+        write_json(self.state / "images.json", {"nodes": {"hub1": {"scan_ok": True, "containers": [
+            container("secdash-grafana-1", "secdash", "grafana", "pinned")]}}})
+        self.assertEqual(self.post(self.NEXT)[1]["error"], patch.MSG_DISABLED)
+
+    def test_image_retag_mode_value_and_use_on_other_actions(self):
+        self.write_next_state()
+        for mode in ("prev", "", "NEXT", None, 1, True, ["next"], {"a": 1}):
+            resp, body = self.post(dict(self.RETAG, mode=mode))
+            self.assertEqual((resp.status, body["error"]), (400, patch.MSG_FORMAT), mode)
+        # mode가 없는 요청은 retag와 fix를 본다. retag_next만 참인 판정으로는 받지 않고 fix_next로 바뀌지도 않는다.
+        resp, body = self.post(self.RETAG)
+        self.assertEqual((resp.status, body["error"]), (400, patch.MSG_DISABLED))
+        # 다른 동작에 mode가 있으면 모양 오류다.
+        self.write_stop_state()
+        self.write_stops({"hub1|secdash|grafana": self.stop_record()})
+        others = [
+            {"action": "image_update", "target": "hub1", "project": "secdash", "service": "grafana", "mode": "next"},
+            {"action": "container_stop", "target": "hub1", "project": "secdash", "service": "grafana", "cve": "CVE-2025-4123", "mode": "next"},
+            {"action": "container_start", "target": "hub1", "project": "secdash", "service": "grafana", "cve": "CVE-2025-4123", "mode": "next"},
+            {"action": "vuln_ack", "target": "hub1", "cve": "CVE-2025-4123", "mode": "next"},
+            {"action": "rescan", "target": "all", "mode": "next"},
+        ]
+        for payload in others:
+            resp, body = self.post(payload)
+            self.assertEqual((resp.status, body["error"]), (400, patch.MSG_FORMAT), payload)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_image_retag_without_mode_is_unchanged(self):
+        self.write_retag_state()
+        resp, body = self.post(self.RETAG)
+        self.assertEqual(resp.status, 201, body)
+        record = json.loads(self.request_files()[0].read_text(encoding="utf-8"))
+        self.assertNotIn("mode", record)
+
+    # POST: 컨테이너 중지(container_stop)와 다시 시작(container_start)
+
+    STOP = {"action": "container_stop", "target": "hub1", "project": "secdash", "service": "grafana", "cve": "CVE-2025-4123"}
+    START = dict(STOP, action="container_start")
+
+    def write_stop_state(self, **over):
+        """중지할 수 있는 취약한 컨테이너 하나를 둔다. over는 판정 컨테이너 항목의 값을 바꾼다."""
+        row = {"retag": False, "fix": None, "stoppable": True}
+        row.update(over)
+        self.write_retag_state(**row)
+
+    @staticmethod
+    def stop_record(**over):
+        rec = {"name": "secdash-grafana-1", "image": "grafana/grafana-oss:11.6.0", "id": "a" * 64, "cves": ["CVE-2025-4123"], "at": 1800000000,
+               "email": "", "restart": "unless-stopped", "job": "0a1b2c3d4e5f"}
+        rec.update(over)
+        return {k: v for k, v in rec.items() if v is not ABSENT}
+
+    def write_stops(self, records):
+        write_json(self.state / "container-stops.json", {"stops": records})
+
+    def test_container_stop_writes_request(self):
+        self.write_stop_state()
+        resp, body = self.post(self.STOP)
+        self.assertEqual(resp.status, 201, body)
+        record = json.loads(self.request_files()[0].read_text(encoding="utf-8"))
+        record.pop("created")
+        self.assertEqual(record, dict(self.STOP, id=body["id"], email="owner@example.com"))
+
+    def test_container_stop_refuses_what_the_verdict_does_not_allow(self):
+        cases = [
+            ({"stoppable": False}, patch.MSG_DISABLED),
+            ({"stoppable": "yes"}, patch.MSG_DISABLED),
+            ({"stoppable": None}, patch.MSG_DISABLED),
+            ({"state": "patched"}, patch.MSG_DISABLED),
+            ({"state": "unknown"}, patch.MSG_DISABLED),
+            ({"project": "other"}, patch.MSG_CONTAINER),
+        ]
+        for over, message in cases:
+            self.write_stop_state(**over)
+            resp, body = self.post(self.STOP)
+            self.assertEqual((resp.status, body["error"]), (400, message), over)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_container_stop_refuses_a_target_that_has_no_verdict(self):
+        # 관리 호스트가 아닌 장비에는 컨테이너 판정이 없으므로 대상을 찾을 수 없음으로 거절한다.
+        self.write_stop_state()
+        resp, body = self.post(dict(self.STOP, target="nas"))
+        self.assertEqual((resp.status, body["error"]), (400, patch.MSG_TARGET))
+        resp, body = self.post(dict(self.STOP, cve="CVE-2099-99999"))
+        self.assertEqual((resp.status, body["error"]), (400, patch.MSG_CVE))
+        (self.state / "kev.json").unlink()
+        self.assertEqual(self.post(self.STOP)[1]["error"], patch.MSG_CVE)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_container_stop_refuses_two_verdict_rows(self):
+        self.write_stop_state()
+        path = self.state / "kev.json"
+        kev = json.loads(path.read_text(encoding="utf-8"))
+        rows = kev["items"][0]["verdicts"]["hub1"]["containers"]
+        for extra in (dict(rows[0], name="secdash-grafana-2"), dict(rows[0], name="secdash-grafana-2", stoppable=False)):
+            kev["items"][0]["verdicts"]["hub1"]["containers"] = [rows[0], extra]
+            write_json(path, kev)
+            self.assertEqual(self.post(self.STOP)[1]["error"], patch.MSG_DISABLED, extra)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_container_stop_refuses_bad_format_and_unknown_keys(self):
+        self.write_stop_state()
+        cases = [
+            {k: v for k, v in self.STOP.items() if k != "cve"},
+            {k: v for k, v in self.STOP.items() if k != "project"},
+            {k: v for k, v in self.STOP.items() if k != "service"},
+            dict(self.STOP, cve="cve-2025-4123"),
+            dict(self.STOP, cve=5),
+            dict(self.STOP, project="a b"),
+            dict(self.STOP, service="g;ls"),
+            dict(self.STOP, name="secdash-grafana-1"),
+            dict(self.STOP, tag="11.6.1"),
+        ]
+        for payload in cases:
+            resp, body = self.post(payload)
+            self.assertEqual((resp.status, body["error"]), (400, patch.MSG_FORMAT), payload)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_container_start_writes_request(self):
+        self.write_stops({"hub1|secdash|grafana": self.stop_record()})
+        resp, body = self.post(self.START)
+        self.assertEqual(resp.status, 201, body)
+        record = json.loads(self.request_files()[0].read_text(encoding="utf-8"))
+        record.pop("created")
+        self.assertEqual(record, dict(self.START, id=body["id"], email="owner@example.com"))
+
+    def test_container_start_needs_a_confirmed_matching_record(self):
+        key = "hub1|secdash|grafana"
+        cases = [
+            ({}, patch.MSG_CONTAINER),  # 기록 없음
+            ({"hub1|secdash|web": self.stop_record()}, patch.MSG_CONTAINER),  # 다른 서비스의 기록
+            ({"nas|secdash|grafana": self.stop_record()}, patch.MSG_CONTAINER),  # 다른 장비의 기록
+            ({key: self.stop_record(pending=True)}, patch.MSG_DISABLED),
+            ({key: self.stop_record(cves=["CVE-2024-0001"])}, patch.MSG_CVE),
+        ]
+        for records, message in cases:
+            self.write_stops(records)
+            resp, body = self.post(self.START)
+            self.assertEqual((resp.status, body["error"]), (400, message), records)
+        (self.state / "container-stops.json").unlink()
+        self.assertEqual(self.post(self.START)[1]["error"], patch.MSG_CONTAINER)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_container_start_refuses_records_that_break_the_format(self):
+        key = "hub1|secdash|grafana"
+        broken = [
+            self.stop_record(name="bad name"), self.stop_record(name=ABSENT), self.stop_record(image="x y"), self.stop_record(id="xyz"),
+            self.stop_record(id="A" * 64), self.stop_record(cves="CVE-2025-4123"), self.stop_record(cves=[]),
+            self.stop_record(cves=["CVE-2025-4123"] * 21), self.stop_record(cves=["bad"]), self.stop_record(at="1800000000"),
+            self.stop_record(at=1.5), self.stop_record(at=True), self.stop_record(restart="Always"), self.stop_record(restart="a" * 21),
+            self.stop_record(job="xyz"), self.stop_record(job=ABSENT), self.stop_record(pending=False), self.stop_record(pending="true"), "문자열",
+        ]
+        for rec in broken:
+            self.write_stops({key: rec})
+            resp, body = self.post(self.START)
+            self.assertEqual((resp.status, body["error"]), (400, patch.MSG_CONTAINER), rec)
+        for bad_key in ("hub1|bad name|grafana", "hub1|secdash", "HUB|secdash|grafana", "hub1|secdash|grafana|x"):
+            self.assertFalse(patch.stop_record_ok(bad_key, self.stop_record()), bad_key)
+        # 파일 모양이 깨졌어도 예외 없이 거절한다.
+        for content in (["목록"], {"stops": ["목록"]}, {"stops": None}, {"other": 1}):
+            write_json(self.state / "container-stops.json", content)
+            self.assertEqual(self.post(self.START)[1]["error"], patch.MSG_CONTAINER, content)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_container_start_accepts_a_record_with_empty_restart_and_email(self):
+        self.write_stops({"hub1|secdash|grafana": self.stop_record(restart="", email="")})
+        self.assertEqual(self.post(self.START)[0].status, 201)
+
+    def test_status_includes_stops(self):
+        status = lambda: json.loads(self.get("/patch/api/status")[1])
+        self.assertIsNone(status()["stops"])
+        stops = {"stops": {"hub1|secdash|grafana": self.stop_record(pending=True)}}
+        write_json(self.state / "container-stops.json", stops)
+        # email 키는 상태 응답에서 뺀다. 파일은 그대로다.
+        self.assertEqual(status()["stops"], {"stops": {"hub1|secdash|grafana": self.stop_record(pending=True, email=ABSENT)}})
+        self.assertEqual(json.loads((self.state / "container-stops.json").read_text(encoding="utf-8")), stops)
+        (self.state / "container-stops.json").write_text("{깨짐", encoding="utf-8")
+        self.assertIsNone(status()["stops"])
+        write_json(self.state / "container-stops.json", ["객체가 아님"])
+        self.assertIsNone(status()["stops"])
+
+    def test_status_leaves_out_the_email_of_every_stop_record(self):
+        status = lambda: json.loads(self.get("/patch/api/status")[1])
+        self.write_stops({"hub1|secdash|grafana": self.stop_record(email="owner@example.com"),
+                          "hub1|secdash|web": self.stop_record(email="other@example.com", pending=True), "hub1|broken": "문자열"})
+        got = status()["stops"]["stops"]
+        self.assertEqual(sorted(got), ["hub1|broken", "hub1|secdash|grafana", "hub1|secdash|web"])
+        self.assertEqual(got["hub1|secdash|grafana"], self.stop_record(email=ABSENT))
+        self.assertEqual(got["hub1|secdash|web"], self.stop_record(email=ABSENT, pending=True))
+        self.assertEqual(got["hub1|broken"], "문자열")
+        self.assertNotIn("example.com", json.dumps(status()["stops"]))
+
+    def test_stop_record_check_refuses_a_trailing_newline(self):
+        key = "hub1|secdash|grafana"
+        self.assertTrue(patch.stop_record_ok(key, self.stop_record()))
+        for bad_key in ("hub1\n|secdash|grafana", "hub1|secdash\n|grafana", "hub1|secdash|grafana\n"):
+            self.assertFalse(patch.stop_record_ok(bad_key, self.stop_record()), bad_key)
+        for field, value in (("name", "secdash-grafana-1\n"), ("image", "grafana/grafana-oss:11.6.0\n"), ("id", "a" * 64 + "\n"),
+                             ("cves", ["CVE-2025-4123\n"]), ("restart", "always\n"), ("job", "0a1b2c3d4e5f\n")):
+            self.assertFalse(patch.stop_record_ok(key, self.stop_record(**{field: value})), field)
+        self.write_stops({key: self.stop_record(name="secdash-grafana-1\n")})
+        self.assertEqual(self.post(self.START)[1]["error"], patch.MSG_CONTAINER)
+
+    def test_one_service_takes_one_job_across_the_four_service_actions(self):
+        self.write_retag_state(stoppable=True, retag_next=True, fix_next="12.0.1", fix_scope="minor")
+        self.write_stops({"hub1|secdash|grafana": self.stop_record()})
+        update = {"action": "image_update", "target": "hub1", "project": "secdash", "service": "grafana"}
+        payloads = {"image_retag": self.RETAG, "image_update": update, "container_stop": self.STOP, "container_start": self.START}
+        for first, first_payload in payloads.items():
+            for second, second_payload in payloads.items():
+                for f in self.request_files():
+                    f.unlink()
+                self.assertEqual(self.post(first_payload)[0].status, 201, first)
+                resp, body = self.post(second_payload)
+                self.assertEqual((resp.status, body["error"]), (409, patch.MSG_DUP), (first, second))
+                self.assertEqual(len(self.request_files()), 1)
+        # 다른 서비스의 요청은 막지 않는다. vuln_ack도 서비스 동작이 아니라 막지 않는다.
+        self.assertEqual(self.post({"action": "vuln_ack", "target": "hub1", "cve": "CVE-2025-4123"})[0].status, 201)
+        write_json(self.state / "images.json", {"nodes": {"hub1": {"scan_ok": True, "containers": [
+            container("secdash-grafana-1", "secdash", "grafana", "up_to_date"), container("secdash-web-1", "secdash", "web", "up_to_date")]}}})
+        self.assertEqual(self.post(dict(update, service="web"))[0].status, 201)
+
+    def test_running_or_queued_job_of_the_same_service_blocks_the_new_requests(self):
+        self.write_stop_state()
+        self.write_stops({"hub1|secdash|grafana": self.stop_record()})
+        for status, expect in (("queued", 409), ("running", 409), ("done", 201), ("failed", 201)):
+            write_json(self.state / "jobs.json", {"updated_at": 1, "paused": False, "jobs": [
+                {"id": "j1", "action": "image_update", "target": "hub1", "project": "secdash", "service": "grafana", "status": status}]})
+            resp, body = self.post(self.STOP)
+            self.assertEqual(resp.status, expect, (status, body))
+            for f in self.request_files():
+                f.unlink()
+        # 같은 장비라도 다른 서비스의 작업은 막지 않는다.
+        write_json(self.state / "jobs.json", {"updated_at": 1, "paused": False, "jobs": [
+            {"id": "j1", "action": "container_start", "target": "hub1", "project": "secdash", "service": "web", "status": "running"}]})
+        self.assertEqual(self.post(self.STOP)[0].status, 201)
+
+    def test_container_requests_show_up_in_status_with_cve(self):
+        self.write_stop_state()
+        self.post(self.STOP)
+        pending = json.loads(self.get("/patch/api/status")[1])["requests"]
+        self.assertEqual([(p["action"], p["project"], p["service"], p["cve"]) for p in pending], [("container_stop", "secdash", "grafana", "CVE-2025-4123")])
+
+    def test_actions_include_the_two_container_actions(self):
+        self.assertIn("container_stop", patch.ACTIONS)
+        self.assertIn("container_start", patch.ACTIONS)
+        self.assertEqual(patch.SERVICE_ACTIONS, ("image_update", "image_retag", "container_stop", "container_start"))
 
     def test_status_includes_acks(self):
         self.assertIsNone(json.loads(self.get("/patch/api/status")[1])["acks"])
@@ -1115,15 +1411,15 @@ const fetch = (url, opt) => {
 const ctx = vm.createContext({ document, window: {}, fetch, localStorage, console, setTimeout, clearTimeout, Date, Math, JSON, Object, Array, Number, String, Set, Promise });
 const probe = `
 function walk(n, f) { if (n && n.tag) { f(n); n.kids.forEach((k) => walk(k, f)); } }
-function vulnButtons(card) {
+function vulnButtons(card, cls) {
   const out = [];
-  walk(card, (n) => { if (String(n.className) === 'vitem') walk(n, (b) => { if (b.tag === 'button') out.push(b); }); });
+  walk(card, (n) => { if (String(n.className) === (cls ?? 'vitem')) walk(n, (b) => { if (b.tag === 'button') out.push(b); }); });
   return out;
 }
-async function click(state, id, text) {
+async function click(state, id, text, cls) {
   st = state;
   const m = buildDevices().find((x) => x.id === id);
-  const b = vulnButtons(deviceCard(m)).find((x) => x.textContent === text);
+  const b = vulnButtons(deviceCard(m), cls).find((x) => x.textContent === text);
   if (!b || b.disabled === true) return { found: !!b, clicked: false };
   askConfirm = async () => true;
   load = async () => {};
@@ -1148,7 +1444,8 @@ function probe(state) {
       links: (() => { const t = []; walk(card, (n) => { if (n.tag === 'a') t.push(n.href); }); return t; })(),
       anchors: (() => { const t = []; walk(card, (n) => { if (n.tag === 'a') t.push({ href: n.href, text: n.textContent, target: n.target, rel: n.rel }); }); return t; })(),
       titled: (() => { const t = []; walk(card, (n) => { if (n.title !== undefined && n.tag !== 'button') t.push({ title: n.title, text: n.textContent }); }); return t; })(),
-      vulnButtons: vulnButtons(card).map((b) => ({ text: b.textContent, disabled: b.disabled === true, title: b.title ?? '' })) };
+      vulnButtons: vulnButtons(card).map((b) => ({ text: b.textContent, disabled: b.disabled === true, title: b.title ?? '' })),
+      stopRows: (() => { const r = []; walk(card, (n) => { if (String(n.className) === 'stoprow') { const b = []; walk(n, (x) => { if (x.tag === 'button') b.push({ text: x.textContent, disabled: x.disabled === true, title: x.title ?? '' }); }); r.push({ text: n.textContent, buttons: b }); } }); return r; })() };
   }) };
 }
 function ask2(action, target, ctx) { return describe(action, target, ctx); }
@@ -1174,11 +1471,11 @@ async function flow(state, id, bulkMode, agree) {
 }
 function sendAll(state, id) { const b = bulk(state, id); return sendBulk(id, b.targets); }
 `;
-vm.runInContext(script + '\n' + probe + '\nglobalThis.probe = probe; globalThis.click = click; globalThis.ask2 = ask2; globalThis.stale = stale; globalThis.jobText = jobText; globalThis.euRo = euRo; globalThis.bulk = bulk; globalThis.pickTheme = pickTheme; globalThis.sendAll = sendAll; globalThis.flow = flow; globalThis.setNow = (v) => { st = v; };\n', ctx);
+vm.runInContext(script + '\n' + probe + '\nglobalThis.probe = probe; globalThis.click = click; globalThis.ask2 = ask2; globalThis.stale = stale; globalThis.jobText = jobText; globalThis.euRo = euRo; globalThis.stopMitigated = stopMitigated; globalThis.bulk = bulk; globalThis.pickTheme = pickTheme; globalThis.sendAll = sendAll; globalThis.flow = flow; globalThis.setNow = (v) => { st = v; };\n', ctx);
 (async () => {
 const out = [];
 for (const c of input) out.push(await (async () => {
-  if (c.kind === 'click') { net.replies = [201]; net.sent = []; const r = await ctx.click(c.state, c.id, c.text); return { ...r, sent: net.sent }; }
+  if (c.kind === 'click') { net.replies = [201]; net.sent = []; const r = await ctx.click(c.state, c.id, c.text, c.cls); return { ...r, sent: net.sent }; }
   if (c.kind === 'bulk') return ctx.bulk(c.state, c.id, c.busy);
   if (c.kind === 'theme') return ctx.pickTheme(c.value);
   if (c.kind === 'flow') { net.replies = [...c.replies]; net.sent = []; const r = await ctx.flow(c.state, c.id, c.bulk, c.agree); return { ...r, sent: net.sent.length }; }
@@ -1186,6 +1483,7 @@ for (const c of input) out.push(await (async () => {
   if (c.kind === 'describe') { ctx.setNow(c.state); return ctx.ask2(c.action, c.target, c.ctx); }
   if (c.kind === 'jobtext') return ctx.jobText(c.state, c.job);
   if (c.kind === 'euro') return ctx.euRo(c.word);
+  if (c.kind === 'stopcase') return ctx.stopMitigated(c.node, c.cve, c.item, c.stops);
   if (c.kind === 'stale') { ctx.setNow(c.state); return ctx.stale(c.job); }
   return ctx.probe(c.state);
 })());
@@ -1397,9 +1695,12 @@ class PageBehaviorTest(unittest.TestCase):
         self.assertIn("가져가기를 기다리는 중입니다", self.flat(d["text"]))
         self.assertNotIn("조치함 요청이 접수되어", self.flat(d["text"]))
         self.assertEqual(self.click(state, label), {"found": True, "clicked": False, "sent": []})
-        # 같은 장비의 다른 CVE 요청은 이 버튼을 막지 않는다.
+        # 같은 서비스의 다른 CVE 요청도 이 버튼을 막는다(서비스당 하나). 다른 서비스의 요청은 막지 않는다.
         other = [dict(waiting[0], cve="CVE-2025-9999")]
         d = self.run_cases([{"kind": "probe", "state": self.retag_state(requests=other)}])[0]["devs"][0]
+        self.assertTrue({x["text"]: x for x in d["vulnButtons"]}[label]["disabled"])
+        elsewhere = [dict(waiting[0], service="web")]
+        d = self.run_cases([{"kind": "probe", "state": self.retag_state(requests=elsewhere)}])[0]["devs"][0]
         self.assertFalse({x["text"]: x for x in d["vulnButtons"]}[label]["disabled"])
 
     def test_ack_waiting_text_is_unchanged_for_vuln_ack(self):
@@ -1490,6 +1791,374 @@ class PageBehaviorTest(unittest.TestCase):
         self.assertEqual(got[0], "태그 변경 secdash-grafana-1")
         self.assertEqual(got[1], "태그 변경 x/y")
         self.assertEqual(got[2], "조치함 표시 CVE-2025-4123")
+
+    # 완화 버튼: 다른 갈래 태그 변경, 컨테이너 중지, 다시 시작
+
+    STOP_CASES = pathlib.Path(__file__).resolve().parent / "stop-mitigated-cases.json"
+    STOPS_KEY = "hub1|secdash|grafana"
+
+    def test_stop_mitigated_matches_the_shared_case_table(self):
+        cases = json.loads(self.STOP_CASES.read_text(encoding="utf-8"))["cases"]
+        self.assertEqual(len(cases), 18)
+        got = self.run_cases([{"kind": "stopcase", "node": c["node"], "cve": c["cve"], "item": c["item"], "stops": c["stops"]} for c in cases])
+        self.assertEqual([(c["name"], g) for c, g in zip(cases, got)], [(c["name"], c["expect"]) for c in cases])
+
+    def mit_verdict(self, **row):
+        v = self.cverdict("vulnerable", version="11.6.0")
+        v["containers"][0].update(row)
+        return v
+
+    def mit_state(self, verdict=None, **over):
+        return self.retag_state(verdict or self.mit_verdict(), **over)
+
+    @staticmethod
+    def stop_rec(**over):
+        rec = {"name": "secdash-grafana-1", "image": "grafana/grafana-oss:11.6.0", "id": "a" * 64, "cves": ["CVE-2025-4123"], "at": 1_800_000_000,
+               "email": "", "restart": "unless-stopped", "job": "0a1b2c3d4e5f"}
+        rec.update(over)
+        return rec
+
+    def stopped_state(self, verdict=None, record=None, **over):
+        """컨테이너를 중지해 둔 hub1. 판정은 기본으로 없다(중지해서 행이 사라진 상태)."""
+        kw = {"images": {"nodes": {"hub1": image_node()}}, "kev": self.gkev(verdict), "stops": {"stops": {self.STOPS_KEY: record or self.stop_rec()}}}
+        kw.update(over)
+        return page_state(**kw)
+
+    def test_mitigated_item_title_color_and_summary(self):
+        state = self.stopped_state()
+        out = self.run_cases([{"kind": "probe", "state": state}])[0]
+        d = out["devs"][0]
+        self.assertEqual((d["vulns"], d["level"]), (["mitigated"], "green"))
+        text = self.flat(d["text"])
+        self.assertRegex(text, r"✓ CVE-2025-4123 Grafana: .+ 컨테이너 중지로 완화함\([^)]+\)")
+        self.assertIn("중지한 컨테이너: secdash-grafana-1", text)
+        self.assertIn("컨테이너 중지로 완화함 1개", text)
+        self.assertIn("해당 취약점 0개", text)
+        self.assertIn("ok", d["classes"])
+        self.assertEqual([b["text"] for b in d["vulnButtons"]], [])  # 다시 시작 버튼은 중지한 컨테이너 절에만 있다.
+        self.assertIn("다시 시작은 이 장비의 중지한 컨테이너 목록에서 합니다.", text)
+        self.assertEqual([b["text"] for r in d["stopRows"] for b in r["buttons"]], ["다시 시작"])
+        # 장비 색과 요약 칸은 조치함과 같게 빨강에서 빠진다.
+        self.assertEqual((out["tileList"][0]["num"], out["tileList"][4]["num"]), ("0", "0"))
+        self.assertNotIn("red", out["tileList"][4]["cls"])
+        self.assertNotIn("해당 취약점", d["reason"] if d["level"] == "red" else "")
+
+    def test_mitigated_reason_for_a_device_with_nothing_else(self):
+        d = self.run_cases([{"kind": "probe", "state": page_state(kev=self.gkev(None), stops=self.stopped_state()["stops"])}])[0]["devs"][0]
+        self.assertEqual((d["vulns"], d["level"]), (["mitigated"], "green"))
+        self.assertEqual(d["reason"], "해당 취약점이 모두 조치함, 버전 확인으로 해결됨, 컨테이너 중지로 완화함 중 하나")
+        # 조치함만 있을 때 문구는 그대로다.
+        acked = page_state(kev=self.gkev(None), acks={"acks": {"hub1|CVE-2025-4123": {"at": 1, "email": "a@b.c"}}})
+        self.assertEqual(self.run_cases([{"kind": "probe", "state": acked}])[0]["devs"][0]["reason"], "해당 취약점이 모두 조치함이거나 버전 확인으로 해결됨")
+
+    def test_mitigated_depends_on_the_remaining_verdict_rows(self):
+        patched = self.cverdict("patched")
+        self.assertEqual(self.run_cases([{"kind": "probe", "state": self.stopped_state(patched)}])[0]["devs"][0]["vulns"], ["mitigated"])
+        # 같은 제품의 다른 컨테이너가 아직 취약하면 열린 항목이다.
+        vulnerable = self.cverdict("vulnerable", version="11.6.0", service="other")
+        self.assertEqual(self.run_cases([{"kind": "probe", "state": self.stopped_state(vulnerable)}])[0]["devs"][0]["vulns"], ["open"])
+        # 다른 컨테이너를 판정하지 못했으면(unknown) 완화로 보지 않는다.
+        unknown = self.cverdict("unknown", version="latest", pinned=False, project="other", service="other")
+        d = self.run_cases([{"kind": "probe", "state": self.stopped_state(unknown)}])[0]["devs"][0]
+        self.assertEqual((d["vulns"], d["level"]), (["open"], "red"))
+        self.assertNotIn("다시 시작", [b["text"] for b in d["vulnButtons"]])
+
+    def test_ack_wins_over_mitigated_and_pending_record_is_ignored(self):
+        acked = self.stopped_state(acks={"acks": {"hub1|CVE-2025-4123": {"at": 1_800_000_000, "email": "a@b.c"}}})
+        self.assertEqual(self.run_cases([{"kind": "probe", "state": acked}])[0]["devs"][0]["vulns"], ["ack"])
+        pending = self.stopped_state(record=self.stop_rec(pending=True))
+        self.assertEqual(self.run_cases([{"kind": "probe", "state": pending}])[0]["devs"][0]["vulns"], ["open"])
+        other_cve = self.stopped_state(record=self.stop_rec(cves=["CVE-2024-0001"]))
+        self.assertEqual(self.run_cases([{"kind": "probe", "state": other_cve}])[0]["devs"][0]["vulns"], ["open"])
+
+    def test_broken_or_missing_stops_never_raise(self):
+        for stops in (None, [], ["x"], "oops", 5, {}, {"stops": None}, {"stops": "oops"}, {"stops": ["x"]}, {"stops": {"hub1|secdash|grafana": "x"}},
+                      {"stops": {"hub1|secdash|grafana": None}}, {"stops": {"hub1|secdash|grafana": self.stop_rec(cves="CVE-2025-4123")}},
+                      {"stops": {"hub1|secdash|grafana": self.stop_rec(id="zz")}}, {"stops": {"hub1|bad name|grafana": self.stop_rec()}},
+                      {"stops": {"hub1|secdash|grafana": self.stop_rec(at="1")}}):
+            d = self.run_cases([{"kind": "probe", "state": self.stopped_state(stops=stops)}])[0]["devs"][0]
+            self.assertEqual((d["vulns"], d["level"]), (["open"], "red"), stops)
+            self.assertNotIn("다시 시작", [b["text"] for b in d["vulnButtons"]], stops)
+        # stops 키가 아예 없는 옛 상태도 같다.
+        state = self.stopped_state()
+        del state["stops"]
+        self.assertEqual(self.run_cases([{"kind": "probe", "state": state}])[0]["devs"][0]["vulns"], ["open"])
+
+    def test_start_button_sends_target_project_service_and_cve(self):
+        r = self.run_cases([{"kind": "click", "state": self.stopped_state(), "id": "hub1", "text": "다시 시작", "cls": "stoprow"}])[0]
+        self.assertTrue(r["clicked"])
+        self.assertEqual(r["sent"], [{"action": "container_start", "target": "hub1", "project": "secdash", "service": "grafana", "cve": "CVE-2025-4123"}])
+
+    def test_start_button_is_disabled_while_the_service_has_a_request_or_job(self):
+        base = {"target": "hub1", "project": "secdash", "service": "grafana"}
+        waits = [
+            ("requests", [dict(base, action="container_start", cve="CVE-2025-4123")]),
+            ("requests", [dict(base, action="image_update")]),  # cve가 없는 다른 동작도 같은 서비스면 막는다.
+            ("jobs", {"jobs": [dict(base, action="image_retag", status="running", cve="CVE-2025-4123")]}),
+            ("jobs", {"jobs": [dict(base, action="container_stop", status="queued", cve="CVE-2025-4123")]}),
+        ]
+        for key, value in waits:
+            state = self.stopped_state(**{key: value})
+            d = self.run_cases([{"kind": "probe", "state": state}])[0]["devs"][0]
+            b = d["stopRows"][0]["buttons"][0]
+            self.assertEqual((b["text"], b["disabled"]), ("다시 시작", True), (key, value))
+            self.assertIn("이미 대기 중", b["title"])
+            self.assertEqual(self.run_cases([{"kind": "click", "state": state, "id": "hub1", "text": "다시 시작", "cls": "stoprow"}])[0], {"found": True, "clicked": False, "sent": []})
+        # 끝난 작업과 다른 서비스의 요청은 막지 않는다.
+        for key, value in (("jobs", {"jobs": [dict(base, action="image_update", status="done")]}),
+                           ("requests", [dict(base, action="image_update", service="web")])):
+            d = self.run_cases([{"kind": "probe", "state": self.stopped_state(**{key: value})}])[0]["devs"][0]
+            self.assertFalse(d["stopRows"][0]["buttons"][0]["disabled"], (key, value))
+
+    def test_start_waiting_text_follows_the_existing_convention(self):
+        waiting = [{"action": "container_start", "target": "hub1", "project": "secdash", "service": "grafana", "cve": "CVE-2025-4123"}]
+        text = self.flat(self.run_cases([{"kind": "probe", "state": self.stopped_state(requests=waiting)}])[0]["devs"][0]["text"])
+        self.assertIn("다시 시작 요청이 접수되어", text)
+        self.assertIn("가져가기를 기다리는 중입니다", text)
+        waiting[0]["action"] = "container_stop"
+        text = self.flat(self.run_cases([{"kind": "probe", "state": self.mit_state(requests=waiting)}])[0]["devs"][0]["text"])
+        self.assertIn("컨테이너 중지 요청이 접수되어", text)
+
+    def test_waiting_text_prefers_the_service_action_over_the_ack_request(self):
+        ack = {"action": "vuln_ack", "target": "hub1", "cve": "CVE-2025-4123"}
+        stop = {"action": "container_stop", "target": "hub1", "project": "secdash", "service": "grafana", "cve": "CVE-2025-4123"}
+        for waiting in ([ack, stop], [stop, ack]):
+            text = self.flat(self.run_cases([{"kind": "probe", "state": self.mit_state(requests=waiting)}])[0]["devs"][0]["text"])
+            self.assertIn("컨테이너 중지 요청이 접수되어", text, waiting)
+            self.assertNotIn("조치함 요청이 접수되어", text, waiting)
+        text = self.flat(self.run_cases([{"kind": "probe", "state": self.mit_state(requests=[ack])}])[0]["devs"][0]["text"])
+        self.assertIn("조치함 요청이 접수되어", text)
+
+    def stop_rows(self, state):
+        return self.run_cases([{"kind": "probe", "state": state}])[0]["devs"][0]["stopRows"]
+
+    def test_stopped_section_shows_the_record_without_any_kev_item(self):
+        for kev in (None, {"items": []}, {"items": [{"cve": "CVE-2024-0001", "matched": True, "nodes": ["nas"]}]}):
+            state = self.stopped_state(kev=kev)
+            d = self.run_cases([{"kind": "probe", "state": state}])[0]["devs"][0]
+            self.assertEqual(d["vulns"], [], kev)
+            (row,) = d["stopRows"]
+            self.assertRegex(row["text"], r"^secdash/grafana \(secdash-grafana-1\), .+ 중지 다시 시작$")
+            self.assertEqual([(b["text"], b["disabled"]) for b in row["buttons"]], [("다시 시작", False)])
+            self.assertIn("중지한 컨테이너 1개", self.flat(d["text"]))
+            r = self.run_cases([{"kind": "click", "state": state, "id": "hub1", "text": "다시 시작", "cls": "stoprow"}])[0]
+            self.assertTrue(r["clicked"], kev)
+            self.assertEqual(r["sent"], [{"action": "container_start", "target": "hub1", "project": "secdash", "service": "grafana",
+                                          "cve": "CVE-2025-4123"}])
+
+    def test_stopped_section_uses_the_first_cve_of_the_record(self):
+        state = self.stopped_state(kev=None, record=self.stop_rec(cves=["CVE-2024-0001", "CVE-2025-4123"]))
+        r = self.run_cases([{"kind": "click", "state": state, "id": "hub1", "text": "다시 시작", "cls": "stoprow"}])[0]
+        self.assertEqual(r["sent"][0]["cve"], "CVE-2024-0001")
+
+    def test_stopped_section_lists_each_confirmed_record_of_the_device(self):
+        stops = {"stops": {"hub1|secdash|grafana": self.stop_rec(), "hub1|secdash|web": self.stop_rec(name="secdash-web-1")}}
+        rows = self.stop_rows(self.stopped_state(kev=None, stops=stops))
+        self.assertEqual(len(rows), 2)
+        self.assertIn("secdash/web (secdash-web-1)", rows[1]["text"])
+
+    def test_stopped_section_is_absent_without_a_usable_record(self):
+        state = self.stopped_state()
+        del state["stops"]
+        cases = [
+            state,
+            self.stopped_state(stops={"stops": {}}),
+            self.stopped_state(record=self.stop_rec(pending=True)),  # 아직 확정되지 않았다.
+            self.stopped_state(stops={"stops": {"nas|secdash|grafana": self.stop_rec()}}),  # 다른 장비의 기록이다.
+            self.stopped_state(stops={"stops": {"hub1|secdash|grafana": self.stop_rec(id="zz")}}),  # 깨진 기록이다.
+            self.stopped_state(stops={"stops": {"hub1|bad name|grafana": self.stop_rec()}}),
+            self.stopped_state(stops={"stops": {"hub1|secdash|grafana": "x"}}),
+            self.stopped_state(stops={"stops": {"hub1|secdash|grafana": self.stop_rec(at="1")}}),
+            self.stopped_state(stops="oops"),
+        ]
+        for st in cases:
+            d = self.run_cases([{"kind": "probe", "state": st}])[0]["devs"][0]
+            self.assertEqual(d["stopRows"], [], st.get("stops"))
+            self.assertNotIn("중지한 컨테이너", self.flat(d["text"]).replace("중지한 컨테이너: ", ""), st.get("stops"))
+
+    def test_stopped_section_only_shows_on_the_device_of_the_record(self):
+        state = self.stopped_state(kev=None, images={"nodes": {"hub1": image_node(), "web2": image_node()}})
+        by_id = {d["id"]: d for d in self.run_cases([{"kind": "probe", "state": state}])[0]["devs"]}
+        self.assertEqual(len(by_id["hub1"]["stopRows"]), 1)
+        self.assertEqual(by_id["web2"]["stopRows"], [])
+
+    def test_stopped_section_button_is_disabled_while_the_service_is_busy(self):
+        base = {"target": "hub1", "project": "secdash", "service": "grafana"}
+        for key, value in (("requests", [dict(base, action="image_update")]),
+                           ("jobs", {"jobs": [dict(base, action="container_stop", status="running", cve="CVE-2025-4123")]})):
+            state = self.stopped_state(kev=None, **{key: value})
+            (row,) = self.stop_rows(state)
+            self.assertEqual([(b["text"], b["disabled"]) for b in row["buttons"]], [("다시 시작", True)], key)
+            self.assertIn("이미 대기 중", row["buttons"][0]["title"])
+            r = self.run_cases([{"kind": "click", "state": state, "id": "hub1", "text": "다시 시작", "cls": "stoprow"}])[0]
+            self.assertEqual(r, {"found": True, "clicked": False, "sent": []})
+        other = self.stopped_state(kev=None, requests=[dict(base, action="image_update", service="web")])
+        self.assertFalse(self.stop_rows(other)[0]["buttons"][0]["disabled"])
+
+    def test_stopped_section_values_stay_text(self):
+        (row,) = self.stop_rows(self.stopped_state(kev=None, record=self.stop_rec(name="x-1")))
+        self.assertNotIn("<", row["text"])
+        source = pathlib.Path(patch.PAGE).read_text(encoding="utf-8")
+        body = source[source.index("function stoppedSection"):source.index("function activeOn")]
+        self.assertNotIn("innerHTML", body)
+
+    def test_start_dialog_text_and_values_stay_text(self):
+        got = self.run_cases([{"kind": "describe", "state": page_state(), "action": "container_start", "target": "hub1",
+                               "ctx": {"stop": self.stop_rec(name="<b>x</b>"), "stopKey": self.STOPS_KEY, "vuln": {"cve": "CVE-2025-4123", "product": "Grafana"}}}])[0]
+        self.assertEqual(got["confirm"], "다시 시작 요청")
+        self.assertIn("다시 시작", got["title"])
+        self.assertIn("secdash/grafana", got["title"])
+        self.assertIn("secdash/grafana 컨테이너(<b>x</b>)를 다시 시작합니다.", got["lines"][0]["text"])
+        # 컨테이너 이름 형식에 맞지 않는 기록(HTML 조각 등)은 버려져 완화로 보이지 않는다.
+        d = self.run_cases([{"kind": "probe", "state": self.stopped_state(record=self.stop_rec(name="<img src=x>"))}])[0]["devs"][0]
+        self.assertNotIn("img", d["tags"])
+        self.assertEqual(d["vulns"], ["open"])
+
+    # 다른 갈래 태그 변경 버튼
+
+    NEXT_LABEL = "태그를 12.0.1로 바꾸고 갱신(다른 갈래)"
+
+    def next_verdict(self, **row):
+        kw = dict(retag=False, fix=None, retag_next=True, fix_next="12.0.1", fix_scope="minor")
+        kw.update(row)
+        return self.mit_verdict(**kw)
+
+    def buttons(self, state):
+        return [b["text"] for b in self.run_cases([{"kind": "probe", "state": state}])[0]["devs"][0]["vulnButtons"]]
+
+    def test_next_button_label_follows_scope_and_particle(self):
+        self.assertEqual(self.buttons(self.mit_state(self.next_verdict())), [self.NEXT_LABEL, "이미 조치함"])
+        self.assertEqual(self.buttons(self.mit_state(self.next_verdict(fix_next="13.0.0", fix_scope="major"))),
+                         ["태그를 13.0.0으로 바꾸고 갱신(큰 버전)", "이미 조치함"])
+        # 3차의 안내 문장은 그대로 두고 그 뒤에 버튼이 온다.
+        d = self.run_cases([{"kind": "probe", "state": self.mit_state(self.next_verdict())}])[0]["devs"][0]
+        text = self.flat(d["text"])
+        self.assertIn("같은 갈래에서는 수정 기준을 찾지 못했습니다. NVD 기준으로 12.0.1 이상이 수정판입니다. 다른 갈래로 바꾸는 일이라", text)
+        self.assertLess(text.index("이미지 갱신을 누르세요."), text.index(self.NEXT_LABEL))
+
+    def test_next_button_conditions(self):
+        for row in ({"retag_next": False}, {"retag_next": "yes"}, {"fix_next": None}, {"fix_next": ""}, {"fix_next": 12}):
+            self.assertEqual(self.buttons(self.mit_state(self.next_verdict(**row))), ["이미 조치함"], row)
+        v = self.next_verdict()
+        v["containers"].append(dict(v["containers"][0], name="secdash-grafana-2"))
+        self.assertEqual(self.buttons(self.mit_state(v)), ["이미 조치함"])
+        # 같은 갈래 태그 변경 버튼이 있으면 지금처럼 그 버튼만 있다.
+        v = self.next_verdict(retag=True, fix="11.6.1-security-01")
+        self.assertEqual(self.buttons(self.mit_state(v)), ["태그를 11.6.1-security-01 이상 보안판으로 바꾸고 갱신", "이미 조치함"])
+
+    def test_next_button_sends_mode_next(self):
+        r = self.run_cases([{"kind": "click", "state": self.mit_state(self.next_verdict()), "id": "hub1", "text": self.NEXT_LABEL}])[0]
+        self.assertTrue(r["clicked"])
+        self.assertEqual(r["sent"], [{"action": "image_retag", "target": "hub1", "project": "secdash", "service": "grafana", "cve": "CVE-2025-4123", "mode": "next"}])
+        # 같은 갈래 버튼의 요청 본문에는 mode가 없다.
+        r = self.run_cases([{"kind": "click", "state": self.mit_state(self.next_verdict(retag=True, fix="11.6.1")), "id": "hub1", "text": "태그를 11.6.1로 바꾸고 갱신"}])[0]
+        self.assertNotIn("mode", r["sent"][0])
+
+    def test_next_button_is_disabled_while_the_service_waits(self):
+        base = {"target": "hub1", "project": "secdash", "service": "grafana"}
+        for key, value in (("requests", [dict(base, action="container_stop", cve="CVE-2025-4123")]),
+                           ("jobs", {"jobs": [dict(base, action="image_update", status="running")]})):
+            d = self.run_cases([{"kind": "probe", "state": self.mit_state(self.next_verdict(), **{key: value})}])[0]["devs"][0]
+            b = {x["text"]: x for x in d["vulnButtons"]}[self.NEXT_LABEL]
+            self.assertTrue(b["disabled"], key)
+            self.assertIn("이미 대기 중", b["title"])
+
+    NEXT_WARNING = "다른 갈래(또는 큰 버전)로 바꿉니다. 새 버전이 데이터 구조를 바꾸면 실패했을 때 되돌린 옛 버전이 데이터를 읽지 못할 수 있습니다. 중요한 데이터는 먼저 백업하세요."
+
+    def test_next_confirmation_adds_the_branch_warning_to_the_retag_sentence(self):
+        c = {"name": "secdash-grafana-1", "project": "secdash", "service": "grafana", "image": "grafana/grafana-oss:11.6.0", "version": "11.6.0",
+             "fix": None, "retag": False, "retag_next": True, "fix_next": "12.0.1", "fix_scope": "minor"}
+        vuln = {"cve": "CVE-2025-4123", "product": "Grafana"}
+        got = self.run_cases([{"kind": "describe", "state": page_state(), "action": "image_retag", "target": "hub1", "ctx": {"container": c, "vuln": vuln, "mode": "next"}},
+                              {"kind": "describe", "state": page_state(), "action": "image_retag", "target": "hub1",
+                               "ctx": {"container": dict(c, fix="11.6.1-security-01"), "vuln": vuln}}])
+        nxt, plain_ = got
+        self.assertEqual(nxt["confirm"], "태그 변경 요청")
+        self.assertIn("secdash/grafana 태그를 11.6.0에서 12.0.1 기준으로 바꾸고 다시 띄웁니다.", nxt["lines"][0]["text"])
+        self.assertIn("데이터 백업 없이 진행합니다.", nxt["lines"][0]["text"])
+        self.assertEqual(nxt["lines"][-1]["text"], self.NEXT_WARNING)
+        self.assertEqual(len(nxt["lines"]), len(plain_["lines"]) + 1)
+        self.assertNotIn(self.NEXT_WARNING, [x["text"] for x in plain_["lines"]])
+        self.assertIn("11.6.1-security-01 기준으로", plain_["lines"][0]["text"])
+
+    # 컨테이너 중지 버튼
+
+    def stop_verdict(self, **row):
+        kw = dict(retag=False, fix=None, stoppable=True)
+        kw.update(row)
+        return self.mit_verdict(**kw)
+
+    def test_stop_button_shows_with_the_ack_button_and_sends_the_request(self):
+        state = self.mit_state(self.stop_verdict())
+        self.assertEqual(self.buttons(state), ["컨테이너 중지", "이미 조치함"])
+        r = self.run_cases([{"kind": "click", "state": state, "id": "hub1", "text": "컨테이너 중지"}])[0]
+        self.assertTrue(r["clicked"])
+        self.assertEqual(r["sent"], [{"action": "container_stop", "target": "hub1", "project": "secdash", "service": "grafana", "cve": "CVE-2025-4123"}])
+        # 이미 조치함 버튼은 한 번만 보인다.
+        self.assertEqual(self.buttons(state).count("이미 조치함"), 1)
+
+    def test_stop_button_conditions(self):
+        for row in ({"stoppable": False}, {"stoppable": "yes"}, {"stoppable": None}):
+            self.assertEqual(self.buttons(self.mit_state(self.stop_verdict(**row))), ["이미 조치함"], row)
+        # 같은 갈래 태그 변경 버튼이 있으면 중지 버튼은 없다.
+        v = self.stop_verdict(retag=True, fix="11.6.1-security-01")
+        self.assertEqual(self.buttons(self.mit_state(v)), ["태그를 11.6.1-security-01 이상 보안판으로 바꾸고 갱신", "이미 조치함"])
+        # 판정 행이 둘이면 서버가 거절하므로 버튼이 없다.
+        v = self.stop_verdict()
+        v["containers"].append(dict(v["containers"][0], name="secdash-grafana-2"))
+        self.assertEqual(self.buttons(self.mit_state(v)), ["이미 조치함"])
+        # 다른 서비스의 행은 세지 않는다.
+        v = self.stop_verdict()
+        v["containers"].append(dict(v["containers"][0], name="secdash-web-1", service="web", stoppable=False))
+        self.assertEqual(self.buttons(self.mit_state(v)), ["컨테이너 중지", "이미 조치함"])
+        # 첫 번째 조건에 맞는 행의 서비스를 쓴다.
+        v = self.stop_verdict(stoppable=False)
+        v["containers"].append(dict(v["containers"][0], name="secdash-web-1", service="web", stoppable=True))
+        r = self.run_cases([{"kind": "click", "state": self.mit_state(v), "id": "hub1", "text": "컨테이너 중지"}])[0]
+        self.assertEqual(r["sent"][0]["service"], "web")
+
+    def test_stop_and_next_buttons_come_together_before_the_ack_button(self):
+        v = self.next_verdict(stoppable=True)
+        self.assertEqual(self.buttons(self.mit_state(v)), [self.NEXT_LABEL, "컨테이너 중지", "이미 조치함"])
+
+    def test_stop_button_without_a_pinned_guidance_branch(self):
+        # 태그가 고정되지 않은 컨테이너는 안내 문장이 "NVD에서 확인하세요"이고 중지 버튼은 그 뒤에 온다.
+        v = self.cverdict("vulnerable", version="11.6", pinned=False)
+        v["containers"][0]["stoppable"] = True
+        d = self.run_cases([{"kind": "probe", "state": self.mit_state(v)}])[0]["devs"][0]
+        self.assertEqual([b["text"] for b in d["vulnButtons"]], ["컨테이너 중지", "이미 조치함"])
+        self.assertIn("수정 버전은 NVD에서 확인하세요.", self.flat(d["text"]))
+
+    def test_stop_button_is_disabled_while_the_service_waits(self):
+        base = {"target": "hub1", "project": "secdash", "service": "grafana"}
+        for key, value in (("requests", [dict(base, action="image_retag", cve="CVE-2025-4123")]),
+                           ("requests", [dict(base, action="container_stop", cve="CVE-2025-4123")]),
+                           ("jobs", {"jobs": [dict(base, action="container_start", status="running")]})):
+            state = self.mit_state(self.stop_verdict(), **{key: value})
+            d = self.run_cases([{"kind": "probe", "state": state}])[0]["devs"][0]
+            b = {x["text"]: x for x in d["vulnButtons"]}["컨테이너 중지"]
+            self.assertTrue(b["disabled"], (key, value))
+            self.assertIn("이미 대기 중", b["title"])
+            self.assertEqual(self.run_cases([{"kind": "click", "state": state, "id": "hub1", "text": "컨테이너 중지"}])[0], {"found": True, "clicked": False, "sent": []})
+
+    def test_stop_confirmation_dialog_text(self):
+        c = {"name": "secdash-grafana-1", "project": "secdash", "service": "grafana", "image": "grafana/grafana-oss:11.6.0", "stoppable": True}
+        got = self.run_cases([{"kind": "describe", "state": page_state(), "action": "container_stop", "target": "hub1",
+                               "ctx": {"container": c, "vuln": {"cve": "CVE-2025-4123", "product": "Grafana"}}}])[0]
+        self.assertEqual(got["confirm"], "컨테이너 중지 요청")
+        self.assertIn("컨테이너 중지", got["title"])
+        self.assertIn("secdash/grafana", got["title"])
+        self.assertEqual([x["text"] for x in got["lines"]], [
+            "secdash/grafana 컨테이너를 멈춥니다. 이 서비스와 그것을 쓰는 화면이나 도메인은 멈춘 동안 쓸 수 없습니다. compose 파일은 바꾸지 않고 이 화면에서 다시 시작할 수 있습니다."])
+
+    def test_container_jobs_show_project_and_service_and_the_branch_mode(self):
+        base = {"target": "hub1", "project": "x", "service": "y", "status": "running", "cve": "CVE-2025-4123"}
+        got = self.run_cases([{"kind": "jobtext", "state": page_state(), "job": dict(base, action="container_stop")},
+                              {"kind": "jobtext", "state": page_state(), "job": dict(base, action="container_start")},
+                              {"kind": "jobtext", "state": page_state(), "job": dict(base, action="image_retag", mode="next")},
+                              {"kind": "jobtext", "state": page_state(), "job": dict(base, action="image_retag")},
+                              {"kind": "jobtext", "state": self.retag_state(), "job": dict(base, action="container_stop", project="secdash", service="grafana")}])
+        self.assertEqual(got, ["컨테이너 중지 x/y", "다시 시작 x/y", "태그 변경(다른 갈래) x/y", "태그 변경 x/y", "컨테이너 중지 secdash-grafana-1"])
 
     def test_retag_values_from_outside_stay_text_nodes(self):
         v = self.retag_verdict(fix="<img src=x onerror=alert(1)>", project="<b>p</b>", service="<i>s</i>")

@@ -2412,6 +2412,149 @@ class ImageRetagTest(Base):
         self.assertEqual(status, "failed")
         self.assertEqual(self.docker.writes, [])
 
+    # ---- 다른 갈래 태그 변경(mode next)
+    NEXT_IMG = "grafana/grafana-oss:11.7.0"
+
+    def write_next_kev(self, **over):
+        row = dict(fix=None, retag=False, retag_next=True, fix_next="11.7.0", fix_scope="minor")
+        row.update(over)
+        self.write_kev(**row)
+
+    def next_job(self, **over):
+        return dict(self.JOB, **dict({"mode": "next"}, **over))
+
+    def run_next(self, job=None, have=("11.6.0", "11.7.0"), **kw):
+        self.docker.new_ref = self.NEXT_IMG
+        return self.run_retag(job=job or self.next_job(), http=self.registry(have), **kw)
+
+    def test_next_mode_success_changes_to_other_branch(self):
+        self.write_next_kev()
+        (status, result), notes = self.run_next()
+        self.assertEqual(status, "done", result)
+        self.assertIn("image: grafana/grafana-oss:11.7.0  # 고정", self.file().decode())
+        self.assertIn("11.6.0에서 11.7.0으로", result)
+        self.assertIn("다른 갈래로 바꿉니다", notes)
+        self.assertIn([patchd.DOCKER_BIN, "pull", self.NEXT_IMG], self.docker.cmds)
+
+    def test_same_branch_job_has_no_other_branch_note(self):
+        (status, result), notes = self.run_retag()
+        self.assertEqual(status, "done", result)
+        self.assertNotIn("다른 갈래로 바꿉니다", notes)
+
+    def test_next_mode_uses_fix_next_and_needs_retag_next_and_no_fix(self):
+        for name, over in (("retag_next가 거짓", dict(retag_next=False)),
+                           ("fix가 있음", dict(fix="11.6.1-security-01")),
+                           ("fix_next가 문자열이 아님", dict(fix_next=None)),
+                           ("판정이 vulnerable이 아님", dict(state="patched"))):
+            with self.subTest(name):
+                self.write_next_kev(**over)
+                (status, result), _ = self.run_next()
+                self.assertEqual(status, "failed")
+                self.assertIn("지금 판정으로는 태그를 바꿀 수 있는", result)
+                self.assert_original()
+                self.assertNotIn("pull", self.docker.verbs())
+
+    def test_next_mode_refuses_a_same_branch_base(self):
+        self.write_next_kev(fix_next="11.6.3", fix_scope="minor")  # 판정이 어긋나도 갈래를 다시 본다.
+        (status, result), _ = self.run_next(have=("11.6.0", "11.6.3"))
+        self.assertEqual(status, "failed")
+        self.assertIn("다른 갈래", result)
+        self.assert_original()
+        self.assertNotIn("pull", self.docker.verbs())
+
+    def test_next_mode_refuses_a_lower_version(self):
+        self.write_next_kev(fix_next="11.5.4")
+        (status, result), _ = self.run_next(have=("11.6.0", "11.5.4"))
+        self.assertEqual(status, "failed")
+        self.assertIn("높은", result)
+        self.assert_original()
+        self.assertNotIn("pull", self.docker.verbs())
+
+    def test_next_mode_still_applies_the_fix_tag_pattern(self):
+        self.write_next_kev(fix_next="11.7")
+        (status, _r), _ = self.run_next(have=("11.6.0", "11.7"))
+        self.assertEqual(status, "failed")
+        self.assert_original()
+
+    def test_unknown_mode_is_refused(self):
+        self.write_next_kev()
+        (status, result), _ = self.run_next(job=self.next_job(mode="other"))
+        self.assertEqual(status, "failed")
+        self.assertIn("알 수 없는", result)
+        self.assertEqual(self.docker.cmds, [])
+
+    def test_job_without_mode_never_uses_fix_next(self):
+        # 수정판이 없고 fix_next만 있는 행이다. mode가 없는 작업은 fix만 보므로 아무것도 바꾸지 않는다.
+        self.write_next_kev()
+        for job in (dict(self.JOB), dict(self.JOB, mode="")):
+            (status, result), _ = self.run_retag(job=job)
+            self.assertEqual(status, "failed")
+            self.assertIn("지금 판정으로는", result)
+            self.assert_original()
+            self.assertNotIn("pull", self.docker.verbs())
+        # fix와 fix_next가 함께 있어도 mode가 없으면 fix로만 바꾼다.
+        self.write_kev(fix_next="11.7.0", fix_scope="minor", retag_next=True)
+        (status, result), _ = self.run_retag()
+        self.assertEqual(status, "done", result)
+        self.assertIn("11.6.1-security-01", self.file().decode())
+        self.assertNotIn("11.7.0", self.file().decode())
+
+    def test_next_job_with_old_retag_row_is_refused(self):
+        self.write_kev()  # retag만 참인 행이다.
+        (status, result), _ = self.run_next()
+        self.assertEqual(status, "failed")
+        self.assertIn("지금 판정으로는", result)
+
+    def test_next_mode_rollback_text_warns_about_data(self):
+        self.write_next_kev()
+        self.docker.bad_after_up = True
+        (status, result), _ = self.run_next()
+        self.assertEqual(status, "failed")
+        self.assertIn("롤백함", result)
+        self.assertIn("새 버전이 데이터를 바꿨으면 옛 버전이 정상 동작하지 않을 수 있습니다. 로그를 확인하세요", result)
+        self.assertLessEqual(len(result), patchd.LOG_WIDTH)
+        self.assert_original()
+        self.assertEqual(self.docker.container_image, ID1)
+
+    def test_next_mode_exception_rollback_text_warns_and_fits(self):
+        self.write_next_kev()
+        real, calls = patchd.wait_container, []
+
+        def flaky(*a, **k):  # 첫 호출(verify)만 예외를 낸다. 롤백 뒤 확인은 실제 함수가 한다.
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("boom")
+            return real(*a, **k)
+        with mock.patch.object(patchd, "wait_container", side_effect=flaky):
+            (status, result), _ = self.run_next()
+        self.assertEqual(status, "failed")
+        self.assertIn("컨테이너를 이전 이미지로 롤백했습니다", result)
+        self.assertIn("새 버전이 데이터를 바꿨으면", result)
+        self.assertLessEqual(len(result), patchd.LOG_WIDTH)
+        self.assertTrue(result.endswith("백업: %s-compose.yml" % JOB), result)  # 200자에 맞춰도 백업 이름은 남는다.
+        self.assert_original()
+
+    def test_same_branch_rollback_text_has_no_data_warning(self):
+        self.docker.bad_after_up = True
+        (status, result), _ = self.run_retag()
+        self.assertIn("롤백함", result)
+        self.assertNotIn("데이터를 바꿨으면", result)
+
+    def test_next_mode_rollback_text_fits_with_a_long_reason(self):
+        self.write_next_kev()
+        real, calls = patchd.wait_container, []
+
+        def long_reason(*a, **k):  # 첫 호출(verify)만 아주 긴 사유로 실패시킨다.
+            calls.append(1)
+            return (False, "가" * 300, ID2) if len(calls) == 1 else real(*a, **k)
+        with mock.patch.object(patchd, "wait_container", side_effect=long_reason):
+            (status, result), _ = self.run_next()
+        self.assertEqual(status, "failed")
+        self.assertTrue(result.startswith("갱신 실패, 롤백함: "))
+        self.assertTrue(result.endswith("로그를 확인하세요"))
+        self.assertLessEqual(len(result), patchd.LOG_WIDTH)
+        self.assertEqual(patchd.clean_line(result), result)  # run_job이 자르지 않는다.
+
     # ---- 등록
     def test_registration(self):
         self.assertIn("image_retag", patchd.ACTIONS)
@@ -2914,6 +3057,851 @@ class ApprovalsRebootLimitTest(ApprovalsLockTest):
         self.run_approvals(lambda a: [])
         self.assertEqual(self.rebooted, ["web1"])
         self.assertFalse(patchd.claim_reboot(self.sd, "web1", 1100 + 60))
+
+
+# ---------------------------------------------------------------- 완화 버튼: 요청 검사와 중복
+CVE_A, CVE_B, CVE_C, CVE_D = "CVE-2025-4123", "CVE-2025-9999", "CVE-2025-1111", "CVE-2025-2222"
+SID = "d" * 64
+SID2 = "e" * 64
+STOP_IMG = "grafana/grafana-oss:11.6.0"
+CASES_NAME = "stop-mitigated-cases.json"
+
+
+def stop_rec(**over):
+    rec = {"name": "iot-mq-1", "image": STOP_IMG, "id": SID, "cves": [CVE_A], "at": T0 - 100, "email": "",
+           "restart": "unless-stopped", "job": JOB}
+    rec.update(over)
+    return rec
+
+
+KEY = "mgmt|iot|mq"
+
+
+class MitigationRequestTest(Base):
+    """container_stop과 container_start와 mode의 요청 검사, 서비스당 작업 하나 규칙."""
+
+    def setUp(self):
+        super().setUp()
+        self.write("kev.json", {"items": [{"cve": CVE_A, "nodes": ["mgmt"]}, {"cve": CVE_B, "nodes": ["mgmt", "web2"]}]})
+        # 다시 시작은 kev.json이 아니라 확정된 중지 기록으로 받는다. mq는 두 CVE가 걸려 있고 other는 하나다.
+        self.write(patchd.STOPS_FILE, {"stops": {KEY: stop_rec(cves=[CVE_A, CVE_B]), "mgmt|iot|other": stop_rec(name="iot-other-1")}})
+
+    def validate(self, data, kev=None, ids=("mgmt", "web2"), stops=None):
+        base = {"id": "aaaaaaaaaaaa", "action": "container_stop", "target": "mgmt", "project": "iot", "service": "mq",
+                "cve": CVE_A, "created": T0}
+        base.update(data)
+        return patchd.validate_request(base, "aaaaaaaaaaaa", T0, set(), set(ids),
+                                       {CVE_A: {"mgmt"}} if kev is None else kev,
+                                       {KEY: stop_rec()} if stops is None else stops)
+
+    def request(self, rid, action="container_stop", **over):
+        data = dict(action=action, target="mgmt", project="iot", service="mq", cve=CVE_A)
+        data.update(over)
+        return self.put(rid, **data)
+
+    def test_stop_and_start_validation(self):
+        for action in ("container_stop", "container_start"):
+            fields, reason = self.validate({"action": action})
+            self.assertEqual(reason, "", action)
+            self.assertEqual((fields["action"], fields["target"], fields["project"], fields["service"], fields["cve"], fields["mode"]),
+                             (action, "mgmt", "iot", "mq", CVE_A, ""))
+            self.assertEqual(self.validate({"action": action, "target": "web2"}, {CVE_A: {"web2"}})[1], "target")  # 관리 호스트가 아니다.
+            self.assertEqual(self.validate({"action": action}, ids=("web2",))[1], "target")  # images.json에 없다.
+            if action == "container_stop":
+                self.assertEqual(self.validate({"action": action}, {})[1], "target")  # kev.json에 없는 CVE
+                self.assertEqual(self.validate({"action": action}, {CVE_A: {"web2"}})[1], "target")  # 그 CVE의 장비가 아니다.
+            for bad in ("x", None, 5, "CVE-2025-1"):
+                self.assertEqual(self.validate({"action": action, "cve": bad})[1], "format", (action, bad))
+            for key in ("project", "service"):
+                for bad in ("a b", "", None, 3, "-x"):
+                    self.assertEqual(self.validate({"action": action, key: bad})[1], "format", (action, key, bad))
+
+    def test_start_is_decided_by_the_stop_record_and_not_by_kev(self):
+        start = {"action": "container_start"}
+        # kev.json에 그 CVE가 없거나 다른 장비의 것이어도 확정 기록이 있으면 받는다.
+        for kev in ({}, {CVE_A: {"web2"}}, {CVE_B: {"mgmt"}}):
+            fields, reason = self.validate(start, kev)
+            self.assertEqual((reason, fields["action"], fields["cve"]), ("", "container_start", CVE_A), kev)
+        self.assertEqual(self.validate(start, {}, stops={KEY: stop_rec(cves=[CVE_B, CVE_A])})[1], "")
+        # 기록이 없거나 확정 전이거나 CVE가 맞지 않거나 다른 서비스의 기록이면 거절한다.
+        rejected = [
+            {}, {"mgmt|iot|other": stop_rec()}, {"web2|iot|mq": stop_rec()},
+            {KEY: stop_rec(pending=True)}, {KEY: stop_rec(cves=[CVE_B])}, {KEY: "x"}, {KEY: None},
+        ]
+        for stops in rejected:
+            self.assertEqual(self.validate(start, stops=stops)[1], "target", stops)
+        self.assertEqual(patchd.validate_request(dict(id="aaaaaaaaaaaa", action="container_start", target="mgmt", project="iot", service="mq",
+                                                      cve=CVE_A, created=T0), "aaaaaaaaaaaa", T0, set(), {"mgmt"}, {CVE_A: {"mgmt"}})[1], "target")  # stops를 주지 않았다.
+        # 장비 조건과 형식 검사는 그대로다.
+        self.assertEqual(self.validate(start, {}, ids=("web2",))[1], "target")
+        self.assertEqual(self.validate(dict(start, target="web2"), {}, stops={"web2|iot|mq": stop_rec()})[1], "target")  # local_node가 아니다.
+        self.assertEqual(self.validate(dict(start, cve="x"), {})[1], "format")
+        self.assertEqual(self.validate(dict(start, service="a b"), {})[1], "format")
+        # 중지는 여전히 kev.json이 기준이다.
+        self.assertEqual(self.validate({"action": "container_stop"}, {}, stops={KEY: stop_rec()})[1], "target")
+
+    def test_ingest_start_uses_the_stop_record_when_kev_lacks_the_cve(self):
+        self.write("kev.json", {"items": []})
+        self.request("aaaaaaaaaaaa", "container_start")
+        self.request("bbbbbbbbbbbb", "container_stop", service="other")
+        self.ingest()
+        got = {j["request_id"]: (j["status"], j["result"]) for j in self.jobs()}
+        self.assertEqual(got["aaaaaaaaaaaa"][0], "queued")
+        self.assertEqual(got["bbbbbbbbbbbb"], ("rejected", patchd.REASONS["target"]))
+        self.write(patchd.STOPS_FILE, {"stops": {KEY: stop_rec(pending=True)}})
+        patchd.save_jobs(self.sd, [], T0)
+        self.request("cccccccccccc", "container_start")
+        self.request("dddddddddddd", "container_start", cve=CVE_B)
+        self.ingest()
+        self.assertEqual([(j["status"], j["result"]) for j in self.jobs()], [("rejected", patchd.REASONS["target"])] * 2)
+        self.write(patchd.STOPS_FILE, {"stops": {KEY: stop_rec(), "mgmt|iot|bad name": stop_rec()}})
+        patchd.save_jobs(self.sd, [], T0)
+        self.request("eeeeeeeeeeee", "container_start", cve=CVE_B)  # 기록의 cves에 없는 CVE다.
+        self.ingest()
+        self.assertEqual([(j["status"], j["result"]) for j in self.jobs()], [("rejected", patchd.REASONS["target"])])
+
+    def test_mode_is_accepted_only_as_next_for_image_retag(self):
+        fields, reason = self.validate({"action": "image_retag", "mode": "next"})
+        self.assertEqual((reason, fields["mode"]), ("", "next"))
+        fields, reason = self.validate({"action": "image_retag"})
+        self.assertEqual((reason, fields["mode"]), ("", ""))
+        for bad in ("", "NEXT", "same", None, 1, True, ["next"], {"a": 1}):
+            self.assertEqual(self.validate({"action": "image_retag", "mode": bad})[1], "format", repr(bad))
+        for action in ("container_stop", "container_start", "image_update"):
+            self.assertEqual(self.validate({"action": action, "mode": "next"})[1], "format", action)
+        for action, extra in (("rescan", {"target": "all"}), ("os_all", {"target": "edge"}), ("vuln_ack", {})):
+            data = dict(extra, action=action, mode="next")
+            self.assertEqual(patchd.validate_request(dict({"id": "aaaaaaaaaaaa", "created": T0, "target": "mgmt", "cve": CVE_A}, **data),
+                                                     "aaaaaaaaaaaa", T0, {"edge"}, {"mgmt"}, {CVE_A: {"mgmt"}})[1], "format", action)
+
+    def test_mode_is_stored_in_the_job(self):
+        self.request("aaaaaaaaaaaa", "image_retag", mode="next")
+        self.ingest()
+        (j,) = self.jobs()
+        self.assertEqual((j["action"], j["status"], j["mode"]), ("image_retag", "queued", "next"))
+        patchd.save_jobs(self.sd, [], T0)
+        self.request("bbbbbbbbbbbb", "image_retag")
+        self.ingest()
+        self.assertEqual(self.jobs()[0]["mode"], "")
+        self.assertEqual(patchd.make_job("cccccccccccc", {"action": "rescan"}, "queued", T0, "", self.new_id)["mode"], "")
+
+    def test_bad_mode_request_is_rejected(self):
+        self.request("aaaaaaaaaaaa", "image_retag", mode="prev")
+        self.request("bbbbbbbbbbbb", "container_stop", mode="next")
+        self.ingest()
+        self.assertEqual([(j["status"], j["result"]) for j in self.jobs()], [("rejected", patchd.REASONS["format"])] * 2)
+
+    def test_ingest_queues_stop_and_start(self):
+        self.request("aaaaaaaaaaaa", "container_stop")
+        self.ingest()
+        self.request("bbbbbbbbbbbb", "container_start", service="other")
+        self.ingest()
+        got = [(j["action"], j["status"], j["service"], j["cve"]) for j in self.jobs()]
+        self.assertEqual(sorted(got), [("container_start", "queued", "other", CVE_A), ("container_stop", "queued", "mq", CVE_A)])
+
+    def test_stop_is_dropped_while_a_retag_waits_for_the_same_service(self):
+        self.request("aaaaaaaaaaaa", "image_retag")
+        self.ingest()
+        p = self.request("bbbbbbbbbbbb", "container_stop")
+        lines = self.ingest()
+        self.assertEqual([j["action"] for j in self.jobs()], ["image_retag"])
+        self.assertTrue(any("이미 있어 버렸습니다" in l for l in lines), lines)
+        self.assertFalse(p.exists())
+
+    def test_any_pair_of_service_actions_is_dropped_for_the_same_service(self):
+        actions = ("container_stop", "container_start", "image_retag", "image_update")
+        for first in actions:
+            for second in actions:
+                patchd.save_jobs(self.sd, [], T0)
+                self.request("aaaaaaaaaaaa", first)
+                self.ingest()
+                self.request("bbbbbbbbbbbb", second, cve=CVE_B)  # CVE가 달라도 같은 서비스면 막는다.
+                self.ingest()
+                self.assertEqual([j["action"] for j in self.jobs()], [first], (first, second))
+
+    def test_running_job_blocks_and_finished_job_does_not(self):
+        self.request("aaaaaaaaaaaa", "container_stop")
+        self.ingest()
+        patchd.update_job(self.sd, self.jobs()[0]["id"], T0, status="running")
+        self.request("bbbbbbbbbbbb", "container_start")
+        self.ingest()
+        self.assertEqual(len(self.jobs()), 1)
+        patchd.update_job(self.sd, self.jobs()[0]["id"], T0, status="done")
+        self.request("cccccccccccc", "container_start")
+        self.ingest()
+        self.assertEqual(sorted(j["action"] for j in self.jobs()), ["container_start", "container_stop"])
+
+    def test_other_service_or_target_is_not_blocked(self):
+        self.request("aaaaaaaaaaaa", "container_stop")
+        self.request("bbbbbbbbbbbb", "image_retag", service="other")
+        self.request("cccccccccccc", "image_update", project="x", target="web2")
+        self.ingest()
+        self.assertEqual(len(self.jobs()), 3)
+
+    def test_same_run_second_request_for_the_service_is_dropped(self):
+        self.put("aaaaaaaaaaaa", mtime=T0 - 20, action="container_stop", target="mgmt", project="iot", service="mq", cve=CVE_A)
+        self.put("bbbbbbbbbbbb", mtime=T0 - 10, action="image_update", target="mgmt", project="iot", service="mq")
+        self.put("cccccccccccc", mtime=T0 - 5, action="container_stop", target="mgmt", project="iot", service="mq", cve=CVE_B)
+        lines = self.ingest()
+        self.assertEqual([j["action"] for j in self.jobs()], ["container_stop"])
+        self.assertEqual(sum("이미 있어 버렸습니다" in l for l in lines), 2)
+
+    def test_non_service_actions_are_not_affected(self):
+        self.put("aaaaaaaaaaaa", action="os_all", target="edge")
+        self.request("bbbbbbbbbbbb", "container_stop")
+        self.ingest()
+        self.assertEqual(sorted(j["action"] for j in self.jobs()), ["container_stop", "os_all"])
+
+
+# ---------------------------------------------------------------- 완화 버튼: 중지와 시작 실행
+class StopDocker:
+    """container_stop과 container_start가 쓰는 docker 명령만 흉내 낸다. 다른 명령이 오면 시험이 실패한다."""
+
+    def __init__(self, clock):
+        self.clock = clock
+        self.cmds = []
+        self.status = "running"
+        self.restart = "unless-stopped"
+        self.labels = ("iot", "mq")
+        self.image = STOP_IMG
+        self.name = "/iot-mq-1"
+        self.ps_ids = [SID[:12]]
+        self.ps_ok = True
+        self.stop_rc, self.stop_out = 0, ""
+        self.stop_result = "exited"
+        self.on_stop = None
+        self.inspect_fail = None  # (종료 코드, 출력)이면 중지와 시작의 첫 inspect가 그렇게 실패한다.
+        self.status_fail = False
+        self.start_rc, self.start_out = 0, ""
+        self.start_result = "running"
+        self.cid = SID
+
+    def verbs(self):
+        return [c[1] for c in self.cmds]
+
+    def __call__(self, argv, timeout=120):
+        assert argv[0] == patchd.DOCKER_BIN, argv
+        self.cmds.append(list(argv))
+        a = argv[1:]
+        if a[0] == "ps":
+            return (0, "\n".join(self.ps_ids) + "\n") if self.ps_ok else (1, "daemon 오류")
+        if a[0] == "stop":
+            if self.on_stop:
+                self.on_stop()
+            if self.stop_rc == 0:
+                self.status = self.stop_result
+            return self.stop_rc, self.stop_out
+        if a[0] == "start":
+            if self.start_rc == 0:
+                self.status = self.start_result
+            return self.start_rc, self.start_out
+        if a[0] == "inspect":
+            fmt = a[a.index("--format") + 1]
+            p, s = self.labels
+            if fmt == patchd.STOP_INSPECT_FORMAT:
+                if self.inspect_fail:
+                    return self.inspect_fail
+                return 0, "%s|%s|%s|%s|%s|%s|%s\n" % (self.cid, self.name, self.image, self.status, p, s, self.restart)
+            if fmt == patchd.START_INSPECT_FORMAT:
+                if self.inspect_fail:
+                    return self.inspect_fail
+                return 0, "%s|%s|%s\n" % (self.status, p, s)
+            if fmt == "{{.State.Status}}":
+                return (1, "오류") if self.status_fail else (0, self.status + "\n")
+            return 0, "%s|0|none|%s\n" % (self.status, ID1)  # wait_container의 확인이다.
+        raise AssertionError("예상하지 못한 docker 명령 %r" % (argv,))
+
+
+class StopBase(Base):
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.dict(patchd.SETTINGS, {"stop_protect": ["protected"]})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.docker = StopDocker(self.clock)
+        self.write_kev()
+
+    def write_kev(self, a_rows=None, **over):
+        """CVE_A와 CVE_B는 iot/mq가 vulnerable이고 CVE_C는 patched, CVE_D는 다른 서비스만 vulnerable이다."""
+        def row(service="mq", **o):
+            r = {"name": "iot-%s-1" % service, "project": "iot", "service": service, "image": STOP_IMG, "state": "vulnerable",
+                 "pinned": True, "stoppable": True}
+            r.update(o)
+            return r
+
+        def item(cve, rows):
+            return {"cve": cve, "nodes": ["mgmt"], "verdicts": {"mgmt": {"containers": rows}}}
+        self.write("kev.json", {"items": [
+            item(CVE_A, a_rows if a_rows is not None else [row(**over), row("other")]),
+            item(CVE_B, [row()]), item(CVE_C, [row(state="patched")]), item(CVE_D, [row("other")])]})
+
+    def stops(self):
+        return patchd.load_stops(self.sd)
+
+    def raw_stops(self):
+        return json.loads((self.sd / patchd.STOPS_FILE).read_text())["stops"]
+
+    def put_stops(self, **recs):
+        self.write(patchd.STOPS_FILE, {"stops": recs})
+
+
+class ContainerStopTest(StopBase):
+    JOB = {"id": JOB, "action": "container_stop", "target": "mgmt", "project": "iot", "service": "mq", "cve": CVE_A,
+           "email": "user@example.com"}
+
+    def run_stop(self, job=None, **kw):
+        notes = []
+        r = patchd.act_container_stop(self.env(local=self.docker, **kw), self.sd, ASSETS, job or dict(self.JOB), notes.append)
+        return r, notes
+
+    def test_success_writes_a_confirmed_record(self):
+        seen = {}
+
+        def on_stop():
+            seen["pending"] = self.raw_stops()[KEY]  # 멈추는 명령 전에 pending 기록이 이미 있어야 한다.
+            self.clock.t += 40
+        self.docker.on_stop = on_stop
+        (status, result), _ = self.run_stop()
+        self.assertEqual(status, "done", result)
+        self.assertIn("iot/mq", result)
+        self.assertNotIn(patchd.RESTART_ALWAYS_NOTE, result)
+        self.assertEqual(seen["pending"], dict(stop_rec(at=T0, email="user@example.com", cves=[CVE_A, CVE_B]), pending=True))
+        self.assertEqual(self.raw_stops(), {KEY: stop_rec(at=T0 + 40, email="user@example.com", cves=[CVE_A, CVE_B])})  # 확정한 시각이다.
+        stop = next(c for c in self.docker.cmds if c[1] == "stop")
+        self.assertEqual(stop, [patchd.DOCKER_BIN, "stop", "-t", "30", "iot-mq-1"])
+        self.assertNotIn("start", self.docker.verbs())
+
+    def test_verify_inspects_by_container_id(self):
+        self.run_stop()
+        verify = [c for c in self.docker.cmds if c[1] == "inspect" and "{{.State.Status}}" in c]
+        self.assertEqual(len(verify), 1)
+        self.assertEqual(verify[0][-1], self.docker.cid)  # 이름은 다른 컨테이너가 다시 쓸 수 있어 Id로 확인한다.
+
+    def test_cves_are_the_vulnerable_ones_of_that_service_only(self):
+        self.run_stop()
+        self.assertEqual(self.stops()[KEY]["cves"], [CVE_A, CVE_B])  # CVE_C는 patched이고 CVE_D는 다른 서비스다.
+
+    def test_always_restart_policy_adds_the_warning(self):
+        self.docker.restart = "always"
+        (status, result), _ = self.run_stop()
+        self.assertEqual(status, "done")
+        self.assertIn("Docker를 다시 시작하면 이 컨테이너가 다시 뜹니다", result)
+        self.assertEqual(self.stops()[KEY]["restart"], "always")
+        self.assertLessEqual(len(result), patchd.LOG_WIDTH)
+
+    def test_stop_protect_null_refuses_without_docker(self):
+        with mock.patch.dict(patchd.SETTINGS, {"stop_protect": None}):
+            (status, result), _ = self.run_stop()
+        self.assertEqual(status, "failed")
+        self.assertIn("꺼져 있습니다", result)
+        self.assertEqual(self.docker.cmds, [])
+        self.assertFalse((self.sd / patchd.STOPS_FILE).exists())
+
+    def test_protected_project_is_refused(self):
+        with mock.patch.dict(patchd.SETTINGS, {"stop_protect": ["x", "iot"]}):
+            (status, result), _ = self.run_stop()
+        self.assertEqual(status, "failed")
+        self.assertIn("보호 대상", result)
+        self.assertEqual(self.docker.cmds, [])
+
+    def test_empty_protect_list_allows_stop(self):
+        with mock.patch.dict(patchd.SETTINGS, {"stop_protect": []}):
+            self.assertEqual(self.run_stop()[0][0], "done")
+
+    def test_two_judgement_rows_are_refused(self):
+        row = {"name": "iot-mq-1", "project": "iot", "service": "mq", "image": STOP_IMG, "state": "vulnerable", "stoppable": True}
+        self.write_kev(a_rows=[row, dict(row, name="iot-mq-2")])
+        (status, result), _ = self.run_stop()
+        self.assertEqual(status, "failed")
+        self.assertIn("판정 행이 여럿", result)
+        self.assertNotIn("stop", self.docker.verbs())
+        self.assertFalse((self.sd / patchd.STOPS_FILE).exists())
+
+    def test_judgement_conditions_are_rechecked_inside_the_lock(self):
+        for name in ("행 없음", "stoppable 거짓", "vulnerable 아님"):
+            with self.subTest(name):
+                if name == "행 없음":
+                    self.write_kev(a_rows=[])
+                else:
+                    self.write_kev(**({"stoppable": False} if name == "stoppable 거짓" else {"state": "unknown"}))
+                (status, result), _ = self.run_stop()
+                self.assertEqual(status, "failed")
+                self.assertIn("지금 판정으로는", result)
+                self.assertNotIn("stop", self.docker.verbs())
+                self.assertFalse((self.sd / patchd.STOPS_FILE).exists())
+
+    def test_image_mismatch_is_refused(self):
+        self.docker.image = "grafana/grafana-oss:11.6.1"
+        (status, result), _ = self.run_stop()
+        self.assertEqual(status, "failed")
+        self.assertIn("이미지가 바뀌어", result)
+        self.assertNotIn("stop", self.docker.verbs())
+        self.assertFalse((self.sd / patchd.STOPS_FILE).exists())
+
+    def test_container_lookup_problems_are_refused(self):
+        for name, setup in (("조회 실패", lambda d: setattr(d, "ps_ok", False)),
+                            ("컨테이너 없음", lambda d: setattr(d, "ps_ids", [])),
+                            ("컨테이너 둘", lambda d: setattr(d, "ps_ids", [SID[:12], SID2[:12]])),
+                            ("라벨 불일치", lambda d: setattr(d, "labels", ("iot", "other"))),
+                            ("실행 중 아님", lambda d: setattr(d, "status", "exited")),
+                            ("inspect 실패", lambda d: setattr(d, "inspect_fail", (1, "오류"))),
+                            ("id 형식", lambda d: setattr(d, "cid", "abc"))):
+            with self.subTest(name):
+                self.docker = StopDocker(self.clock)
+                setup(self.docker)
+                (status, _r), _ = self.run_stop()
+                self.assertEqual(status, "failed")
+                self.assertNotIn("stop", self.docker.verbs())
+                self.assertFalse((self.sd / patchd.STOPS_FILE).exists())
+
+    def test_request_checks(self):
+        for name, job in (("관리 호스트 아님", dict(self.JOB, target="web2")), ("CVE 형식", dict(self.JOB, cve="x")),
+                          ("project 형식", dict(self.JOB, project="a b")), ("작업 번호", dict(self.JOB, id="zz"))):
+            with self.subTest(name):
+                (status, _r), _ = self.run_stop(job=job)
+                self.assertEqual(status, "failed")
+                self.assertEqual(self.docker.cmds, [])
+
+    def test_stop_command_failure_removes_the_pending_record(self):
+        self.docker.stop_rc, self.docker.stop_out = 1, "Error response from daemon: boom"
+        (status, result), _ = self.run_stop()
+        self.assertEqual(status, "failed")
+        self.assertIn("멈추지 못했습니다", result)
+        self.assertEqual(self.raw_stops(), {})
+        self.assertNotIn("start", self.docker.verbs())
+
+    def test_stop_failure_keeps_other_records(self):
+        other = "mgmt|other|svc"
+        self.put_stops(**{other: stop_rec(), KEY: stop_rec(id=SID2)})
+        self.docker.stop_rc = 1
+        self.run_stop()
+        self.assertEqual(list(self.raw_stops()), [other])
+
+    def test_not_exited_after_stop_fails_and_keeps_pending(self):
+        self.docker.stop_result = "running"
+        (status, result), _ = self.run_stop()
+        self.assertEqual(status, "failed")
+        self.assertIn("exited가 아닙니다", result)
+        self.assertIn("running", result)
+        self.assertIn("자동으로 시작하지 않았습니다", result)
+        self.assertEqual(self.raw_stops(), {KEY: dict(stop_rec(at=T0, email="user@example.com", cves=[CVE_A, CVE_B]), pending=True)})
+        self.assertNotIn("start", self.docker.verbs())
+        self.assertEqual(patchd.stop_mitigated("mgmt", CVE_A, {"verdicts": {}}, self.stops()), False)  # pending은 완화로 보지 않는다.
+
+    def test_status_check_failure_keeps_pending_too(self):
+        self.docker.status_fail = True
+        (status, _r), _ = self.run_stop()
+        self.assertEqual(status, "failed")
+        self.assertTrue(self.raw_stops()[KEY]["pending"])
+
+    def test_stale_record_is_overwritten_while_the_container_runs(self):
+        self.put_stops(**{KEY: stop_rec(id=SID2, name="old-mq-1", cves=[CVE_D], at=T0 - 5000)})
+        (status, result), notes = self.run_stop()
+        self.assertEqual(status, "done", result)
+        rec = self.raw_stops()[KEY]
+        self.assertEqual((rec["id"], rec["name"], rec["cves"], "pending" in rec), (SID, "iot-mq-1", [CVE_A, CVE_B], False))
+        self.assertTrue(any("낡은 중지 기록" in n for n in notes), notes)
+
+    def test_steps_run_in_the_registered_order(self):
+        calls, patcher = self.capture()
+        job = patchd.make_job("aaaaaaaaaaaa", self.JOB, "queued", T0, "", lambda: JOB)
+        patchd.save_jobs(self.sd, [job], T0)
+        env = self.env(local=self.docker, images_runner=lambda n, a: "@@BEGIN docker\nabsent\n@@END\n")
+        with patcher, contextlib.redirect_stdout(io.StringIO()):
+            patchd.run_job(env, self.sd, ASSETS, dict(job, id=JOB))
+        self.assertEqual(self.actives(calls), ["prepare", "stop", "verify", "rescan"])
+        self.assertEqual(self.jobs()[0]["status"], "done")
+
+
+class ContainerStartTest(StopBase):
+    JOB = {"id": JOB, "action": "container_start", "target": "mgmt", "project": "iot", "service": "mq", "cve": CVE_A,
+           "email": "user@example.com"}
+
+    def setUp(self):
+        super().setUp()
+        self.docker.status = "exited"
+        self.put_stops(**{KEY: stop_rec(), "mgmt|keep|me": stop_rec()})
+
+    def run_start(self, job=None):
+        notes = []
+        r = patchd.act_container_start(self.env(local=self.docker), self.sd, ASSETS, job or dict(self.JOB), notes.append)
+        return r, notes
+
+    def test_success_starts_by_id_and_deletes_only_that_record(self):
+        (status, result), _ = self.run_start()
+        self.assertEqual(status, "done", result)
+        self.assertEqual(list(self.raw_stops()), ["mgmt|keep|me"])
+        self.assertEqual(next(c for c in self.docker.cmds if c[1] == "start"), [patchd.DOCKER_BIN, "start", SID])
+        self.assertGreaterEqual(self.clock.t - T0, patchd.NOHEALTH_OBSERVE)  # wait_container가 상태를 지켜본다.
+
+    def test_pending_record_is_accepted(self):
+        self.put_stops(**{KEY: dict(stop_rec(), pending=True)})
+        self.assertEqual(self.run_start()[0][0], "done")
+        self.assertEqual(self.raw_stops(), {})
+
+    def test_no_record_is_refused(self):
+        self.put_stops()
+        (status, result), _ = self.run_start()
+        self.assertEqual(status, "failed")
+        self.assertIn("기록이 없어", result)
+        self.assertEqual(self.docker.cmds, [])
+
+    def test_cve_not_in_record_is_refused_and_record_stays(self):
+        (status, result), _ = self.run_start(dict(self.JOB, cve=CVE_B))
+        self.assertEqual(status, "failed")
+        self.assertIn("이 CVE", result)
+        self.assertEqual(self.docker.cmds, [])
+        self.assertIn(KEY, self.raw_stops())
+
+    def test_request_checks(self):
+        for job in (dict(self.JOB, target="web2"), dict(self.JOB, cve="x"), dict(self.JOB, service="a b")):
+            (status, _r), _ = self.run_start(job)
+            self.assertEqual(status, "failed")
+        self.assertEqual(self.docker.cmds, [])
+        self.assertIn(KEY, self.raw_stops())
+
+    def test_no_such_object_deletes_the_record(self):
+        for text in ("Error: No such object: " + SID, "error: no such object: x"):
+            self.put_stops(**{KEY: stop_rec()})
+            self.docker.inspect_fail = (1, text)
+            (status, result), _ = self.run_start()
+            self.assertEqual(status, "failed")
+            self.assertIn("No such object", result)
+            self.assertEqual(self.raw_stops(), {})
+            self.assertNotIn("start", self.docker.verbs())
+
+    def test_other_inspect_errors_keep_the_record(self):
+        for text in ("Cannot connect to the Docker daemon", "시간 제한 60초를 넘었습니다", ""):
+            self.docker.inspect_fail = (1, text)
+            (status, result), _ = self.run_start()
+            self.assertEqual(status, "failed")
+            self.assertIn("그대로 둡니다", result)
+            self.assertIn(KEY, self.raw_stops())
+            self.assertNotIn("start", self.docker.verbs())
+
+    def test_label_mismatch_deletes_the_record(self):
+        self.docker.labels = ("iot", "other")
+        (status, result), _ = self.run_start()
+        self.assertEqual(status, "failed")
+        self.assertIn("iot/other", result)
+        self.assertNotIn(KEY, self.raw_stops())
+        self.assertNotIn("start", self.docker.verbs())
+
+    def test_not_exited_deletes_the_record_and_names_the_state(self):
+        self.docker.status = "running"
+        (status, result), _ = self.run_start()
+        self.assertEqual(status, "failed")
+        self.assertIn("running", result)
+        self.assertNotIn(KEY, self.raw_stops())
+        self.assertNotIn("start", self.docker.verbs())
+
+    def test_start_command_failure_keeps_the_record(self):
+        self.docker.start_rc, self.docker.start_out = 1, "Error: boom"
+        (status, result), _ = self.run_start()
+        self.assertEqual(status, "failed")
+        self.assertIn(KEY, self.raw_stops())
+
+    def test_wait_container_failure_keeps_the_record(self):
+        self.docker.start_result = "exited"  # 시작 명령은 성공했지만 곧 다시 멈춘다.
+        (status, result), _ = self.run_start()
+        self.assertEqual(status, "failed")
+        self.assertIn("상태 확인에 실패", result)
+        self.assertIn("다음 컨테이너 조회에서 떠 있으면 중지 기록을 지웁니다", result)
+        self.assertIn(KEY, self.raw_stops())
+
+    def test_steps_run_in_the_registered_order(self):
+        calls, patcher = self.capture()
+        job = patchd.make_job("aaaaaaaaaaaa", self.JOB, "queued", T0, "", lambda: JOB)
+        patchd.save_jobs(self.sd, [job], T0)
+        env = self.env(local=self.docker, images_runner=lambda n, a: "@@BEGIN docker\nabsent\n@@END\n")
+        with patcher, contextlib.redirect_stdout(io.StringIO()):
+            patchd.run_job(env, self.sd, ASSETS, dict(job, id=JOB))
+        self.assertEqual(self.actives(calls), ["prepare", "start", "verify", "rescan"])
+        self.assertEqual(self.jobs()[0]["status"], "done")
+
+
+class MitigationRegistrationTest(StopBase):
+    def test_registration(self):
+        for a in ("container_stop", "container_start"):
+            self.assertIn(a, patchd.ACTIONS)
+        self.assertEqual((patchd.LABELS["container_stop"], patchd.LABELS["container_start"]), ("컨테이너 중지", "컨테이너 다시 시작"))
+        self.assertEqual([k for k, _ in patchd.STEPS["container_stop"]], ["prepare", "stop", "verify", "rescan"])
+        self.assertEqual([k for k, _ in patchd.STEPS["container_start"]], ["prepare", "start", "verify", "rescan"])
+        self.assertIs(patchd.EXECUTORS["container_stop"], patchd.act_container_stop)
+        self.assertIs(patchd.EXECUTORS["container_start"], patchd.act_container_start)
+        self.assertEqual(set(patchd.EXECUTORS), set(patchd.ACTIONS) - set(patchd.VULN_ACTIONS))
+        job = {"action": "container_stop", "project": "iot", "service": "mq"}
+        self.assertEqual(patchd.job_label(job), "컨테이너 중지 iot/mq")
+        self.assertEqual(patchd.job_label(dict(job, action="container_start")), "컨테이너 다시 시작 iot/mq")
+        for a in ("container_stop", "container_start"):
+            self.assertIsInstance(patchd.estimate_seconds(self.sd, {"action": a}), int)
+            self.assertGreater(patchd.estimate_seconds(self.sd, {"action": a}), 0)
+
+    def test_refresh_after_rescans_images_and_verdicts(self):
+        for a in ("container_stop", "container_start"):
+            with mock.patch.object(patchd, "rescan_images_node") as rescan, mock.patch.object(patchd, "refresh_verdicts") as refresh:
+                patchd.refresh_after(self.env(), self.sd, ASSETS, {"action": a, "target": "mgmt"}, lambda *x: None)
+            self.assertEqual((rescan.call_count, refresh.call_count), (1, 1), a)
+
+    def test_queue_waits_while_docker_is_not_ready(self):
+        for a in ("container_stop", "container_start"):
+            job = patchd.make_job("aaaaaaaaaaaa", {"action": a, "target": "mgmt", "project": "iot", "service": "mq", "cve": CVE_A},
+                                  "queued", T0, "", lambda: JOB)
+            patchd.save_jobs(self.sd, [job], T0)
+            with contextlib.redirect_stdout(io.StringIO()):
+                patchd._jobs_locked(self.sd, ASSETS, self.env(docker_ready=lambda: False))
+            self.assertEqual(self.jobs()[0]["status"], "queued", a)
+
+    def test_interrupted_text_for_both_actions(self):
+        for a, word in (("container_stop", "이미 멈췄을 수 있고"), ("container_start", "이미 시작됐을 수 있으니")):
+            job = patchd.make_job("aaaaaaaaaaaa", {"action": a, "target": "mgmt", "project": "iot", "service": "mq"},
+                                  "queued", T0, "", lambda: JOB)
+            job["status"] = "running"
+            patchd.save_jobs(self.sd, [job], T0)
+            with contextlib.redirect_stdout(io.StringIO()):
+                patchd._jobs_locked(self.sd, ASSETS, self.env())
+            res = self.jobs()[0]
+            self.assertEqual(res["status"], "interrupted")
+            self.assertIn(word, res["result"])
+
+    def test_queue_runs_stop_then_removes_nothing_else(self):
+        self.put("aaaaaaaaaaaa", action="container_stop", target="mgmt", project="iot", service="mq", cve=CVE_A)
+        env = self.env(local=self.docker, images_runner=lambda n, a: "@@BEGIN docker\nabsent\n@@END\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            patchd.cmd_jobs(self.sd, ASSETS, env)
+        (j,) = self.jobs()
+        self.assertEqual((j["action"], j["status"]), ("container_stop", "done"))
+        self.assertIn(KEY, self.raw_stops())
+
+
+# ---------------------------------------------------------------- 완화 버튼: 맞춰 보기, 알림, 기록 검사, 비교 표
+class ReconcileTest(StopBase):
+    STARTED = T0 + 1000
+
+    def reconcile(self, running=(("iot", "mq"),), node="mgmt", started=None, now=None):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return patchd.reconcile_stops(self.sd, node, self.STARTED if started is None else started, set(running),
+                                          lambda: T0 + 2000 if now is None else now)
+
+    def test_confirmed_record_of_a_running_service_is_deleted(self):
+        self.put_stops(**{KEY: stop_rec(at=self.STARTED - 1)})
+        lines = self.reconcile()
+        self.assertEqual(self.raw_stops(), {})
+        self.assertEqual(len(lines), 1)
+        self.assertIn("다시 떠서 중지 기록을 지웠습니다", lines[0])
+
+    def test_confirmed_record_of_a_stopped_service_stays(self):
+        rec = stop_rec(at=self.STARTED - 1)
+        self.put_stops(**{KEY: rec})
+        self.assertEqual(self.reconcile(running=[("iot", "other")]), [])
+        self.assertEqual(self.raw_stops(), {KEY: rec})
+
+    def test_record_written_at_or_after_the_scan_start_stays(self):
+        for at in (self.STARTED, self.STARTED + 5):
+            self.put_stops(**{KEY: stop_rec(at=at)})
+            self.reconcile()
+            self.assertIn(KEY, self.raw_stops(), at)
+
+    def test_record_confirmed_during_the_scan_survives(self):
+        # 조회가 시작된 뒤(pending 기록 뒤)에 확정된 기록은 조회가 멈추기 전의 컨테이너를 봤을 수 있어 지우지 않는다.
+        self.put_stops(**{KEY: stop_rec(at=T0 + 1002, job=JOB)})
+        self.reconcile(started=T0 + 1001.5)
+        self.assertIn(KEY, self.raw_stops())
+
+    def test_other_nodes_and_services_are_left_alone(self):
+        recs = {"web2|iot|mq": stop_rec(at=T0), "mgmt|iot|other": stop_rec(at=T0), KEY: stop_rec(at=T0)}
+        self.put_stops(**recs)
+        self.reconcile()
+        self.assertEqual(sorted(self.raw_stops()), ["mgmt|iot|other", "web2|iot|mq"])
+
+    def test_pending_with_an_active_job_stays(self):
+        for state in ("queued", "running"):
+            self.write("jobs.json", {"jobs": [{"id": JOB, "status": state}]})
+            rec = dict(stop_rec(at=self.STARTED - 1), pending=True)
+            self.put_stops(**{KEY: rec})
+            self.assertEqual(self.reconcile(), [])
+            self.assertEqual(self.raw_stops(), {KEY: rec}, state)
+
+    def test_pending_with_a_finished_job_and_running_service_is_deleted(self):
+        self.write("jobs.json", {"jobs": [{"id": JOB, "status": "failed"}]})
+        self.put_stops(**{KEY: dict(stop_rec(at=self.STARTED - 1), pending=True)})
+        self.reconcile()
+        self.assertEqual(self.raw_stops(), {})
+
+    def test_pending_with_a_finished_job_and_stopped_service_is_confirmed(self):
+        self.write("jobs.json", {"jobs": [{"id": JOB, "status": "interrupted"}]})
+        self.put_stops(**{KEY: dict(stop_rec(at=self.STARTED - 1), pending=True)})
+        lines = self.reconcile(running=[], now=T0 + 3000)
+        self.assertEqual(len(lines), 1)
+        rec = self.raw_stops()[KEY]
+        self.assertNotIn("pending", rec)
+        self.assertEqual(rec["at"], T0 + 3000)  # 확정한 시각이다.
+        self.assertTrue(patchd.stop_mitigated("mgmt", CVE_A, {"verdicts": {}}, self.stops()))
+
+    def test_pending_with_a_job_missing_from_jobs_json_is_handled(self):
+        self.put_stops(**{KEY: dict(stop_rec(at=self.STARTED - 1), pending=True)})
+        self.reconcile(running=[])
+        self.assertNotIn("pending", self.raw_stops()[KEY])
+
+    def test_pending_written_after_the_scan_start_stays(self):
+        rec = dict(stop_rec(at=self.STARTED), pending=True)
+        self.put_stops(**{KEY: rec})
+        self.reconcile(running=[])
+        self.assertEqual(self.raw_stops(), {KEY: rec})
+
+    def test_invalid_records_are_dropped_when_the_file_is_rewritten(self):
+        self.put_stops(**{KEY: stop_rec(at=self.STARTED - 1), "mgmt|bad name|x": stop_rec(), "mgmt|a|b": {"x": 1}})
+        self.reconcile()
+        self.assertEqual(self.raw_stops(), {})
+
+    def test_file_is_not_rewritten_when_nothing_changes(self):
+        self.put_stops(**{KEY: stop_rec(at=self.STARTED - 1)})
+        before = (self.sd / patchd.STOPS_FILE).read_text()
+        self.reconcile(running=[])
+        self.assertEqual((self.sd / patchd.STOPS_FILE).read_text(), before)
+
+    # ---- 조회와 합치기 연결
+    def scan_out(self, running=True):
+        return images_out("/srv/x/p", "/srv/x/p/compose.yml", image=STOP_IMG) if running else "@@BEGIN docker\nyes\n@@BEGIN containers\n@@BEGIN images\n@@END\n"
+
+    def rescan(self, runner, node="mgmt"):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return patchd.rescan_images_node(self.sd, node, ASSETS, runner, lambda i, t: t,
+                                             lambda m, u, h: (200, {"docker-content-digest": D1}, b""), self.clock.now)
+
+    def test_rescan_reconciles_after_the_scan_is_merged(self):
+        self.put_stops(**{KEY: stop_rec(at=T0 - 100), "mgmt|keep|me": stop_rec(at=T0 - 100)})
+        self.rescan(lambda n, a: self.scan_out())
+        self.assertEqual(list(self.raw_stops()), ["mgmt|keep|me"])  # iot/mq가 실행 중이라 지웠고 keep/me는 조회에 없어 남았다.
+
+    def test_rescan_keeps_the_record_of_a_stopped_service(self):
+        self.put_stops(**{KEY: stop_rec(at=T0 - 100)})
+        self.rescan(lambda n, a: self.scan_out(running=False))
+        self.assertIn(KEY, self.raw_stops())
+
+    def test_failed_scan_does_nothing(self):
+        self.put_stops(**{KEY: stop_rec(at=T0 - 100), "mgmt|p|s": dict(stop_rec(at=T0 - 100), pending=True)})
+        before = (self.sd / patchd.STOPS_FILE).read_text()
+
+        def boom(n, a):
+            raise RuntimeError("종료 코드 1")
+        self.rescan(boom)
+        self.assertEqual((self.sd / patchd.STOPS_FILE).read_text(), before)
+        self.rescan(lambda n, a: "@@BEGIN docker\nerror\n@@END\n")
+        self.assertEqual((self.sd / patchd.STOPS_FILE).read_text(), before)
+
+    def test_scan_not_merged_because_a_newer_value_exists_does_nothing(self):
+        self.put_stops(**{KEY: stop_rec(at=T0 - 100)})
+        self.write("images.json", {"nodes": {"mgmt": {"scan_ok": True, "containers": [], "scanned_at": T0 + 500}}})
+        self.rescan(lambda n, a: self.scan_out())
+        self.assertIn(KEY, self.raw_stops())
+
+    def test_merge_functions_report_whether_they_applied(self):
+        self.write("images.json", {"nodes": {"mgmt": {"scan_ok": True, "scanned_at": T0 + 500}, "web2": {"scan_ok": True, "scanned_at": T0 - 5}}})
+        fresh = {"mgmt": {"scan_ok": True, "scanned_at": T0}, "web2": {"scan_ok": True, "scanned_at": T0}}
+        self.assertEqual(patchd.merge_nodes(self.sd, "images.json", fresh, T0 - 1, self.clock.now), {"web2"})
+        self.assertTrue(patchd.merge_node(self.sd, "images.json", "web2", {"scan_ok": True, "scanned_at": T0}, self.clock.now, started=T0))
+        self.assertFalse(patchd.merge_node(self.sd, "images.json", "mgmt", {"scan_ok": True, "scanned_at": T0}, self.clock.now, started=T0))
+        self.assertTrue(patchd.merge_node(self.sd, "images.json", "mgmt", None, self.clock.now))
+
+    def test_a_record_confirmed_while_the_scan_runs_survives_the_reconcile(self):
+        # 조회 도중 중지 작업이 기록을 확정하는 경우다. 조회 결과에는 아직 컨테이너가 실행 중으로 보인다.
+        self.put_stops(**{KEY: dict(stop_rec(at=T0 - 5), pending=True)})
+
+        def runner(n, a):
+            self.clock.t += 1
+            rec = stop_rec(at=int(self.clock.t))
+            self.write(patchd.STOPS_FILE, {"stops": {KEY: rec}})
+            return self.scan_out()
+        self.rescan(runner)
+        self.assertEqual(self.raw_stops()[KEY]["at"], T0 + 1)
+
+    def test_only_the_local_node_is_reconciled(self):
+        self.put_stops(**{"web2|iot|mq": stop_rec(at=T0 - 100)})
+        with contextlib.redirect_stdout(io.StringIO()):
+            patchd.reconcile_images_entry(self.sd, "web2", {"scan_ok": True, "containers": [{"project": "iot", "service": "mq"}]}, T0, self.clock.now)
+        self.assertEqual(list(self.raw_stops()), ["web2|iot|mq"])
+
+    def test_cmd_images_reconciles_the_local_node(self):
+        self.put_stops(**{KEY: stop_rec(at=T0 - 100)})
+        runner = lambda n, a: self.scan_out() if n == "mgmt" else "@@BEGIN docker\nabsent\n@@END\n"
+        with contextlib.redirect_stdout(io.StringIO()):
+            patchd.cmd_images(self.sd, ASSETS, runner, lambda i, t: t, lambda m, u, h: (200, {"docker-content-digest": D1}, b""), self.clock.now)
+        self.assertEqual(self.raw_stops(), {})
+
+
+class StopAlertTest(StopBase):
+    def kev(self, verdicts=None, nodes=("mgmt",)):
+        return {"items": [{"cve": CVE_A, "matched": True, "nodes": list(nodes), "vendor": "Grafana Labs", "product": "Grafana",
+                           "verdicts": {} if verdicts is None else verdicts}]}
+
+    def keys(self, kev, stops=None, acks=None):
+        return [a[0] for a in patchd.build_alerts({"generated_at": T0, "nodes": {}}, kev, T0, acks=acks, stops=stops)]
+
+    def test_confirmed_stop_removes_the_alert(self):
+        stops = {KEY: stop_rec()}
+        self.assertEqual(self.keys(self.kev()), ["kev:" + CVE_A])
+        self.assertEqual(self.keys(self.kev(), stops), [])
+        self.assertEqual(self.keys(self.kev(), {}), ["kev:" + CVE_A])
+        self.assertEqual(self.keys(self.kev()), ["kev:" + CVE_A])  # stops를 안 넘기면 지금처럼 알린다.
+
+    def test_pending_other_cve_or_vulnerable_verdict_still_alerts(self):
+        vuln = {"mgmt": {"source": "container", "state": "vulnerable", "containers": [{"state": "vulnerable"}]}}
+        for name, kev, stops in (("pending", self.kev(), {KEY: dict(stop_rec(), pending=True)}),
+                                 ("다른 CVE", self.kev(), {KEY: stop_rec(cves=[CVE_B])}),
+                                 ("다른 장비", self.kev(), {"web2|iot|mq": stop_rec()}),
+                                 ("판정 vulnerable", self.kev(vuln), {KEY: stop_rec()}),
+                                 ("형식 오류 기록", self.kev(), {KEY: stop_rec(id="x")})):
+            self.assertEqual(self.keys(kev, stops), ["kev:" + CVE_A], name)
+
+    def test_every_node_must_be_handled(self):
+        stops = {KEY: stop_rec()}
+        self.assertEqual(self.keys(self.kev(nodes=("mgmt", "web2")), stops), ["kev:" + CVE_A])
+        self.assertEqual(self.keys(self.kev(nodes=("mgmt", "web2")), stops, acks={"web2|" + CVE_A: {"at": 1}}), [])  # 조치함과 섞는다.
+
+    def test_cmd_notify_reads_the_stops_file(self):
+        self.write("patch.json", {"generated_at": T0, "nodes": {}})
+        self.write("kev.json", self.kev())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            patchd.cmd_notify(self.sd, True, self.clock.now)
+        self.assertIn(CVE_A, out.getvalue())
+        self.put_stops(**{KEY: stop_rec()})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            patchd.cmd_notify(self.sd, True, self.clock.now)
+        self.assertNotIn(CVE_A, out.getvalue())
+        self.assertIn("새로 알릴 일이 없습니다", out.getvalue())
+
+
+class StopRecordTest(unittest.TestCase):
+    def test_record_check_and_load(self):
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            self.assertEqual(patchd.load_stops(sd), {})  # 파일이 없다.
+            good = stop_rec()
+            bad = {"mgmt|iot|a": stop_rec(name="bad name"), "mgmt|iot|b": stop_rec(image="x y"), "mgmt|iot|c": stop_rec(id="XYZ"),
+                   "mgmt|iot|d": stop_rec(cves=[]), "mgmt|iot|e": stop_rec(cves=["x"]), "mgmt|iot|f": stop_rec(cves=[CVE_A] * 21),
+                   "mgmt|iot|g": stop_rec(at="1"), "mgmt|iot|h": stop_rec(at=True), "mgmt|iot|i": stop_rec(restart="Always"),
+                   "mgmt|iot|j": stop_rec(job="zz"), "mgmt|iot|r": stop_rec(job="ABCDEFGHIJKL"), "mgmt|iot|k": stop_rec(pending=False), "mgmt|iot|l": stop_rec(cves="x"),
+                   "mgmt|iot": stop_rec(), "mgmt|iot|m|n": stop_rec(), "BAD|iot|o": stop_rec(), "mgmt|a b|o": stop_rec(),
+                   "mgmt|iot|p": "text"}
+            (sd / patchd.STOPS_FILE).write_text(json.dumps({"stops": dict(bad, **{KEY: good, "mgmt|iot|q": dict(stop_rec(), pending=True)})}))
+            self.assertEqual(sorted(patchd.load_stops(sd)), [KEY, "mgmt|iot|q"])
+            (sd / patchd.STOPS_FILE).write_text(json.dumps({"stops": ["x"]}))
+            self.assertEqual(patchd.load_stops(sd), {})
+            (sd / patchd.STOPS_FILE).write_text("{깨짐")
+            self.assertEqual(patchd.load_stops(sd), {})
+
+    def test_comparison_table_matches_expectations(self):
+        root = Path(__file__).resolve().parents[2]
+        # 이 저장소는 docs/패치실행/homepage/에, 공개 저장소는 web/에 표가 있다. 두 위치를 차례로 찾는다.
+        path = next((p for p in (root / "docs" / "패치실행" / "homepage" / CASES_NAME, root / "web" / CASES_NAME) if p.exists()), None)
+        self.assertIsNotNone(path, "비교 표 %s를 찾지 못했습니다" % CASES_NAME)
+        cases = json.loads(path.read_text(encoding="utf-8"))["cases"]
+        self.assertEqual(len(cases), 18)
+        for c in cases:
+            self.assertEqual(patchd.stop_mitigated(c["node"], c["cve"], c["item"], c["stops"]), c["expect"], c["name"])
 
 
 if __name__ == "__main__":
